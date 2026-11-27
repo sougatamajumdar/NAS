@@ -1,5 +1,5 @@
+import { useState } from "react"
 import {
-  Bell,
   Command,
   HardDrive,
   Menu,
@@ -8,14 +8,17 @@ import {
 import { useLocation } from "react-router-dom"
 
 import UserMenu from "./UserMenu"
-
 import GlobalSearch from "./GlobalSearch"
+import CommandPalette from "./CommandPalette"
+import NotificationCenter from "./NotificationCenter"
 
 import { useUIStore } from "@/store/uiStore"
+import { useAuthStore } from "@/store/authStore"
 
 export default function Topbar() {
-
+  const [commandOpen, setCommandOpen] = useState(false)
   const location = useLocation()
+  const systemConfig = useAuthStore((state) => state.systemConfig)
 
   const openSidebar =
     useUIStore(
@@ -24,8 +27,11 @@ export default function Topbar() {
 
   const titles = {
     "/drive": "My Drive",
+    "/starred": "Starred",
     "/shared": "Shared Files",
+    "/trash": "Recycle Bin",
     "/storage": "Storage Analytics",
+    "/ai": "AI Intelligence Suite",
     "/admin": "Admin Dashboard",
   }
 
@@ -155,7 +161,7 @@ export default function Topbar() {
                 text-muted-foreground
               "
             >
-              Futuristic NAS Storage System
+              {systemConfig?.system_name || "CloudNAS"} Storage OS
             </p>
 
           </div>
@@ -174,33 +180,11 @@ export default function Topbar() {
         >
 
           {/* Notification */}
-
-          <button
-            className="
-              hidden
-              sm:flex
-              h-10
-              w-10
-              lg:h-11
-              lg:w-11
-              rounded-2xl
-              glass
-              border
-              border-white/10
-              items-center
-              justify-center
-              hover:bg-white/10
-              transition
-            "
-          >
-
-            <Bell className="h-5 w-5" />
-
-          </button>
+          <NotificationCenter />
 
           {/* Shortcut */}
-
           <button
+            onClick={() => setCommandOpen(true)}
             className="
               hidden
               xl:flex
@@ -214,13 +198,13 @@ export default function Topbar() {
               border-white/10
               text-sm
               text-muted-foreground
+              hover:text-foreground
+              hover:bg-white/5
+              transition
             "
           >
-
             <Command className="h-4 w-4" />
-
             CTRL + K
-
           </button>
 
           <UserMenu />
@@ -228,6 +212,8 @@ export default function Topbar() {
         </div>
 
       </div>
+
+      <CommandPalette open={commandOpen} onOpenChange={setCommandOpen} />
 
       {/* SEARCH */}
 

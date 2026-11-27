@@ -1,7 +1,17 @@
 from django.http import Http404
+from mongoengine.errors import ValidationError as MongoValidationError
+from pymongo.errors import AutoReconnect, ServerSelectionTimeoutError
+from pymongo.read_preferences import ReadPreference
+from rest_framework.exceptions import APIException
 from rest_framework.response import Response
 
 from .models import Node, UploadSession
+
+
+class DatabaseUnavailableException(APIException):
+    status_code = 503
+    default_detail = "Storage database temporarily unavailable. Please retry in a moment."
+    default_code = "service_unavailable"
 
 
 class NodeMixin:
@@ -21,10 +31,19 @@ class NodeMixin:
             query["type"] = node_type
 
         try:
-            return Node.objects.get(**query)
+            return Node.objects.read_preference(ReadPreference.PRIMARY_PREFERRED).get(**query)
 
         except Node.DoesNotExist:
             raise Http404("Node not found")
+        except MongoValidationError:
+            raise Http404("Node not found")
+        except (ServerSelectionTimeoutError, AutoReconnect):
+            try:
+                return Node.objects.read_preference(ReadPreference.SECONDARY_PREFERRED).get(**query)
+            except Node.DoesNotExist:
+                raise Http404("Node not found")
+            except Exception:
+                raise DatabaseUnavailableException()
 
     def check_node_access(
         self,
@@ -36,12 +55,22 @@ class NodeMixin:
         if node.owner_id == user.id:
             return True
 
-        shared = Share.objects.filter(
-            node=node,
-            shared_with_id=user.id
-        ).first()
+        # Check direct share or ancestor folder share
+        current = node
+        try:
+            while current:
+                shared = (
+                    Share.objects.read_preference(ReadPreference.PRIMARY_PREFERRED)
+                    .filter(node=current, shared_with_id=user.id)
+                    .first()
+                )
+                if shared:
+                    return True
+                current = current.parent
+        except (ServerSelectionTimeoutError, AutoReconnect):
+            return False
 
-        return bool(shared)
+        return False
 
 
 class UploadSessionMixin:
@@ -71,7 +100,7 @@ class ResponseMixin:
         status_code=200
     ):
         return Response(
-            data or {},
+            data if data is not None else {},
             status=status_code
         )
 

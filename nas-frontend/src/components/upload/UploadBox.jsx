@@ -30,7 +30,6 @@ export default function UploadBox({
       (state) =>
         state.validateDiskOperation
     )
-  const get = useFileStore.getState
 
   const onDrop = async (
     acceptedFiles
@@ -55,7 +54,7 @@ export default function UploadBox({
 
     for (const file of acceptedFiles) {
 
-      get().uploadFile(
+      uploadFile(
         file,
         currentFolder
       )

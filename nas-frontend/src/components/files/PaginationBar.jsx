@@ -1,8 +1,7 @@
-import { Button } from "@/components/ui/button"
 import { useFileStore } from "@/store/fileStore"
+import Pagination from "@/components/common/Pagination"
 
 export default function PaginationBar() {
-
   const {
     pagination,
     currentFolder,
@@ -12,101 +11,38 @@ export default function PaginationBar() {
     searchNodes,
   } = useFileStore()
 
-  const {
-    currentPage,
-    next,
-    previous,
-    count,
-  } = pagination
+  const { currentPage = 1, count = 0, pageSize = 24, totalPages: storeTotalPages } = pagination
 
-  if (count === 0) {
+  if (!count) {
     return null
   }
 
-  const totalPages =
-    Math.ceil(count / 20)
+  const totalPages = storeTotalPages || Math.max(1, Math.ceil(count / pageSize))
 
-  const handlePrev = () => {
-
-    const page =
-      currentPage - 1
-
+  const handlePageChange = (page) => {
     if (searchMode) {
-
-      searchNodes(
-        searchQuery,
-        page
-      )
-
+      searchNodes(searchQuery, page, pageSize)
     } else {
-
-      fetchNodes(
-        currentFolder,
-        page
-      )
+      fetchNodes(currentFolder, page, pageSize)
     }
   }
 
-  const handleNext = () => {
-
-    const page =
-      currentPage + 1
-
+  const handlePageSizeChange = (newSize) => {
     if (searchMode) {
-
-      searchNodes(
-        searchQuery,
-        page
-      )
-
+      searchNodes(searchQuery, 1, newSize)
     } else {
-
-      fetchNodes(
-        currentFolder,
-        page
-      )
+      fetchNodes(currentFolder, 1, newSize)
     }
   }
 
   return (
-
-    <div
-      className="
-        flex
-        items-center
-        justify-center
-        gap-4
-        py-6
-      "
-    >
-
-      <Button
-        variant="outline"
-        disabled={!previous}
-        onClick={handlePrev}
-      >
-        Previous
-      </Button>
-
-      <span
-        className="
-          text-sm
-          text-muted-foreground
-        "
-      >
-        Page {currentPage}
-        {" / "}
-        {totalPages}
-      </span>
-
-      <Button
-        variant="outline"
-        disabled={!next}
-        onClick={handleNext}
-      >
-        Next
-      </Button>
-
-    </div>
+    <Pagination
+      currentPage={currentPage}
+      totalPages={totalPages}
+      totalItems={count}
+      pageSize={pageSize}
+      onPageChange={handlePageChange}
+      onPageSizeChange={handlePageSizeChange}
+    />
   )
 }

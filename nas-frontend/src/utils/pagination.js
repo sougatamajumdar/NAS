@@ -3,7 +3,7 @@ export const getPageInfo = (
   previousUrl,
   nextUrl,
   count,
-  pageSize = 10
+  pageSize = 50
 ) => {
 
   let currentPage = 1

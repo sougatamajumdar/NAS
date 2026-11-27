@@ -1,23 +1,28 @@
 import { create } from "zustand"
-
 import api from "@/services/api"
-
 import { toast } from "sonner"
+import { useAuthStore } from "@/store/authStore"
 
 export const useAdminStore = create((set, get) => ({
-
   users: [],
   usersCount: 0,
+  usersPageSize: 50,
+  usersTotalPages: 1,
   usersNext: null,
   usersPrevious: null,
+  userQuotas: {},
 
   disks: [],
   disksCount: 0,
+  disksPageSize: 50,
+  disksTotalPages: 1,
   disksNext: null,
   disksPrevious: null,
 
   backups: [],
   backupsCount: 0,
+  backupsPageSize: 50,
+  backupsTotalPages: 1,
   backupsNext: null,
   backupsPrevious: null,
   scannedDisks: [],
@@ -27,486 +32,450 @@ export const useAdminStore = create((set, get) => ({
     files: 0,
     folders: 0,
     active_disks: 0,
+    host_platform: null,
+  },
+
+  systemSettings: null,
+  hostPlatform: null,
+  recommendedModels: [],
+  ollamaStatus: {
+    connected: false,
+    base_url: "http://127.0.0.1:11434",
+    models: [],
+    model_names: [],
+    error: null,
   },
 
   loading: false,
   scanLoading: false,
   actionLoading: false,
-  processingDiskId:null,
+  settingsLoading: false,
+  settingsSaving: false,
+  ollamaLoading: false,
+  pullingModel: null,
+  testingOllama: false,
+  processingDiskId: null,
+  maintenanceLoading: false,
 
-  // ======================
-  // FETCH ALL
-  // ======================
   fetchAdminData: async () => {
-
     set({ loading: true })
-
     try {
-
-      const [
-        statsRes,
-        usersRes,
-        disksRes,
-        backupsRes
-      ] = await Promise.all([
-
-        api.get(
-          "/admin/dashboard/stats/"
-        ),
-
-        api.get(
-          "/admin/users/"
-        ),
-
-        api.get(
-          "/admin/disks/"
-        ),
-
-        api.get(
-          "/admin/backups/"
-        )
+      const [statsRes, usersRes, disksRes, backupsRes] = await Promise.all([
+        api.get("/admin/dashboard/stats/"),
+        api.get("/admin/users/"),
+        api.get("/admin/disks/"),
+        api.get("/admin/backups/"),
       ])
 
-      // console.log("disksRes", disksRes)  // Debugging line
-
       set({
-        dashboardStats:
-          statsRes.data,
+        dashboardStats: statsRes.data,
+        hostPlatform: statsRes.data?.host_platform || get().hostPlatform,
 
-        users:
-          usersRes.data.results || [],
+        users: usersRes.data.results || [],
+        usersCount: usersRes.data.count || 0,
+        usersPageSize: usersRes.data.page_size || 50,
+        usersTotalPages:
+          usersRes.data.total_pages ||
+          Math.max(1, Math.ceil((usersRes.data.count || 0) / (usersRes.data.page_size || 50))),
+        usersNext: usersRes.data.next,
+        usersPrevious: usersRes.data.previous,
 
-        usersCount:
-          usersRes.data.count || 0,
+        disks: disksRes.data.results || [],
+        disksCount: disksRes.data.count || 0,
+        disksPageSize: disksRes.data.page_size || 50,
+        disksTotalPages:
+          disksRes.data.total_pages ||
+          Math.max(1, Math.ceil((disksRes.data.count || 0) / (disksRes.data.page_size || 50))),
+        disksNext: disksRes.data.next,
+        disksPrevious: disksRes.data.previous,
 
-        usersNext:
-          usersRes.data.next,
-
-        usersPrevious:
-          usersRes.data.previous,
-
-        disks:
-          disksRes.data.results || [],
-
-        disksCount:
-          disksRes.data.count || 0,
-
-        disksNext:
-          disksRes.data.next,
-
-        disksPrevious:
-          disksRes.data.previous,
-
-        backups:
-          backupsRes.data.results || [],
-
-        backupsCount:
-          backupsRes.data.count || 0,
-
-        backupsNext:
-          backupsRes.data.next,
-
-        backupsPrevious:
-          backupsRes.data.previous,
+        backups: backupsRes.data.results || [],
+        backupsCount: backupsRes.data.count || 0,
+        backupsPageSize: backupsRes.data.page_size || 50,
+        backupsTotalPages:
+          backupsRes.data.total_pages ||
+          Math.max(1, Math.ceil((backupsRes.data.count || 0) / (backupsRes.data.page_size || 50))),
+        backupsNext: backupsRes.data.next,
+        backupsPrevious: backupsRes.data.previous,
 
         loading: false,
       })
-
     } catch (error) {
-
       console.error(error)
-
       toast.error("Failed to load admin data")
-
       set({ loading: false })
     }
   },
 
-  // ======================
-  // SCAN DISKS
-  // ======================
-  scanDisks: async () => {
-
-    set({
-      scanLoading: true
-    })
-
+  fetchQuotas: async () => {
     try {
-
-      const response =
-        await api.get(
-          "/admin/disks/scan/"
-        )
-
-      set({
-        scannedDisks: response.data
-      })
-
-    } catch (error) {
-
-      toast.error(
-        "Failed to scan disks"
-      )
-
-    } finally {
-
-      set({
-        scanLoading: false
-      })
+      const response = await api.get("/admin/quotas/")
+      const list = response.data?.data || response.data || []
+      const map = {}
+      if (Array.isArray(list)) {
+        list.forEach((q) => {
+          if (q?.user_id !== undefined) map[q.user_id] = q
+        })
+      }
+      set({ userQuotas: map })
+    } catch {
+      // ignore if MongoDB offline
     }
   },
 
-  // ======================
-  // CREATE USER
-  // ======================
-  createUser: async (data) => {
-
-    set({ actionLoading: true })
-
+  updateUserQuota: async (userId, maxBytes) => {
     try {
-
-      await api.post(
-        "/admin/users/",
-        data
-      )
-
-      toast.success("User created")
-
-      await get().fetchAdminData()
-
-      return {
-        success: true
-      }
-
+      const response = await api.patch(`/admin/quotas/${userId}/`, { max_bytes: maxBytes })
+      const updated = response.data?.data || response.data
+      set((state) => ({
+        userQuotas: {
+          ...state.userQuotas,
+          [userId]: updated,
+        },
+      }))
+      toast.success("User quota updated")
+      return { success: true }
     } catch (error) {
+      toast.error(error?.response?.data?.error || "Failed to update quota")
+      return { success: false }
+    }
+  },
 
+  scanDisks: async () => {
+    set({ scanLoading: true })
+    try {
+      const response = await api.get("/admin/disks/scan/")
+      set({ scannedDisks: response.data || [] })
+    } catch {
+      toast.error("Failed to scan disks")
+    } finally {
+      set({ scanLoading: false })
+    }
+  },
+
+  createUser: async (data) => {
+    set({ actionLoading: true })
+    try {
+      await api.post("/admin/users/", data)
+      toast.success("User created")
+      await Promise.all([get().fetchAdminData(), get().fetchQuotas()])
+      return { success: true }
+    } catch (error) {
       const message =
         error?.response?.data?.detail ||
         error?.response?.data?.error ||
+        error?.response?.data?.username?.[0] ||
+        error?.response?.data?.email?.[0] ||
         "Failed to create user"
-
       toast.error(message)
-
-      return {
-        success:false,
-        error:error.response?.data
-      }
-
+      return { success: false, error: error.response?.data }
     } finally {
-
-      set({
-        actionLoading: false
-      })
+      set({ actionLoading: false })
     }
   },
 
-  // ======================
-  // UPDATE USER
-  // ======================
-  updateUser: async (
-    userId,
-    data
-  ) => {
-
+  updateUser: async (userId, data) => {
     try {
-
-      await api.patch(
-        `/admin/users/${userId}/`,
-        data
-      )
-
+      await api.patch(`/admin/users/${userId}/`, data)
       toast.success("User updated")
-
       await get().fetchAdminData()
-
     } catch (error) {
-
       console.error(error)
-
       toast.error("Failed to update user")
     }
   },
 
-  // ======================
-  // DELETE USER
-  // ======================
   deleteUser: async (userId) => {
-
     try {
-
-      await api.delete(
-        `/admin/users/${userId}/`
-      )
-
+      await api.delete(`/admin/users/${userId}/`)
       toast.success("User deleted")
-
       await get().fetchAdminData()
-
     } catch (error) {
-
       console.error(error)
-
-      toast.error(
-        error.response?.data?.error ||
-        "Delete failed"
-      )
+      toast.error(error.response?.data?.error || "Delete failed")
     }
   },
 
-  // ======================
-  // CREATE DISK
-  // ======================
   createDisk: async (data) => {
-
     try {
-
-      await api.post(
-        "/admin/disks/",
-        data
-      )
-
-      toast.success("Disk added")
-
-      await Promise.all([
-        get().fetchAdminData(),
-        get().scanDisks()
-      ])
-
+      await api.post("/admin/disks/", data)
+      toast.success("Storage pool added")
+      await Promise.all([get().fetchAdminData(), get().scanDisks()])
       return { success: true }
-
     } catch (error) {
-
-      return {
-        success: false,
-        error: error.response?.data
-      }
+      const msg =
+        error?.response?.data?.mount_path?.[0] ||
+        error?.response?.data?.error ||
+        "Failed to add disk"
+      toast.error(msg)
+      return { success: false, error: error.response?.data }
     }
   },
 
-  // ======================
-  // DISABLE DISK
-  // ======================
+  enableDisk: async (diskId) => {
+    try {
+      await api.patch(`/admin/disks/${diskId}/enable/`)
+      toast.success("Disk enabled")
+      await get().fetchAdminData()
+    } catch (error) {
+      console.error(error)
+      toast.error("Failed to enable disk")
+    }
+  },
+
   disableDisk: async (diskId) => {
-
     try {
-
-      await api.patch(
-        `/admin/disks/${diskId}/disable/`
-      )
-
+      await api.patch(`/admin/disks/${diskId}/disable/`)
       toast.success("Disk disabled")
-
       await get().fetchAdminData()
-
     } catch (error) {
-
       console.error(error)
-
-      toast.error("Failed")
+      toast.error("Failed to disable disk")
     }
   },
 
-  // ======================
-  // DELETE DISK
-  // ======================
   deleteDisk: async (diskId) => {
-
     try {
-
-      await api.delete(
-        `/admin/disks/${diskId}/`
-      )
-
+      await api.delete(`/admin/disks/${diskId}/`)
       toast.success("Disk deleted")
-
       await get().fetchAdminData()
-
     } catch (error) {
-
       console.error(error)
-
-      toast.error(
-        error.response?.data?.error ||
-        "Delete failed"
-      )
+      toast.error(error.response?.data?.error || "Delete failed")
     }
   },
 
-  // ======================
-  // CREATE BACKUP
-  // ======================
   createBackup: async (data) => {
-
+    set({ actionLoading: true })
     try {
-
-      await api.post(
-        "/admin/backups/",
-        data
-      )
-
-      toast.success("Backup created")
-
+      await api.post("/admin/backups/", data)
+      toast.success("Backup archive created")
       await get().fetchAdminData()
-
+      return { success: true }
     } catch (error) {
-
       console.error(error)
-
-      toast.error("Backup failed")
+      toast.error(error?.response?.data?.error || "Backup failed")
+      return { success: false }
+    } finally {
+      set({ actionLoading: false })
     }
   },
+
+  downloadBackup: async (backup) => {
+    try {
+      const response = await api.get(`/admin/backups/${backup.id}/download/`, {
+        responseType: "blob",
+      })
+      const blobUrl = URL.createObjectURL(response.data)
+      const link = document.createElement("a")
+      link.href = blobUrl
+      const filePart = backup.backup_file ? backup.backup_file.split(/[\\/]/).pop() : `backup_${backup.id}.zip`
+      link.download = filePart
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(blobUrl)
+      toast.success("Backup archive downloaded")
+    } catch (error) {
+      toast.error(error?.response?.data?.error || "Backup file missing or failed to download")
+    }
+  },
+
+  deleteBackup: async (backupId) => {
+    try {
+      await api.delete(`/admin/backups/${backupId}/`)
+      toast.success("Backup archive deleted")
+      await get().fetchAdminData()
+    } catch (error) {
+      toast.error(error?.response?.data?.error || "Failed to delete backup")
+    }
+  },
+
+  runMaintenance: async (action = "all") => {
+    set({ maintenanceLoading: true })
+    try {
+      const res = await api.post("/admin/maintenance/", { action })
+      const data = res.data?.data || res.data || {}
+      const parts = []
+      if (data.uploads) {
+        parts.push(`Cleaned ${data.uploads.cleaned_sessions ?? 0} temp upload sessions`)
+      }
+      if (data.trash) {
+        parts.push(`Purged ${data.trash.purged_nodes ?? 0} expired trash items`)
+      }
+      toast.success(parts.join(" • ") || "Maintenance completed")
+      await get().fetchAdminData()
+      return data
+    } catch (error) {
+      toast.error(error?.response?.data?.error || "Maintenance action failed")
+      return null
+    } finally {
+      set({ maintenanceLoading: false })
+    }
+  },
+
+  // ======================
+  // SETTINGS & OLLAMA ENGINE
+  // ======================
+  fetchSettings: async () => {
+    set({ settingsLoading: true })
+    try {
+      const res = await api.get("/admin/settings/")
+      const payload = res.data?.data || res.data
+      set({
+        systemSettings: payload.settings || null,
+        hostPlatform: payload.host_platform || get().hostPlatform,
+        recommendedModels: payload.recommended_models || [],
+        settingsLoading: false,
+      })
+      return payload
+    } catch (error) {
+      console.error(error)
+      set({ settingsLoading: false })
+      return null
+    }
+  },
+
+  updateSettings: async (updates) => {
+    set({ settingsSaving: true })
+    try {
+      const res = await api.patch("/admin/settings/", updates)
+      const payload = res.data?.data || res.data
+      set({
+        systemSettings: payload.settings || updates,
+        settingsSaving: false,
+      })
+      useAuthStore.getState().fetchSystemConfig()
+      toast.success("System & AI settings saved")
+      return { success: true, data: payload }
+    } catch (error) {
+      set({ settingsSaving: false })
+      toast.error(error?.response?.data?.error || "Failed to save settings")
+      return { success: false }
+    }
+  },
+
+  checkOllamaStatus: async (baseUrl = null) => {
+    set({ ollamaLoading: true })
+    try {
+      const query = baseUrl ? `?base_url=${encodeURIComponent(baseUrl)}` : ""
+      const res = await api.get(`/admin/ai/ollama/status/${query}`)
+      const payload = res.data?.data || res.data
+      set({
+        ollamaStatus: {
+          connected: Boolean(payload.connected),
+          base_url: payload.base_url || baseUrl || "http://127.0.0.1:11434",
+          models: payload.models || [],
+          model_names: payload.model_names || [],
+          error: payload.error || null,
+        },
+        recommendedModels: payload.recommended_models || get().recommendedModels,
+        ollamaLoading: false,
+      })
+      return payload
+    } catch (error) {
+      set({ ollamaLoading: false })
+      toast.error(error?.response?.data?.error || "Failed to check Ollama status")
+      return null
+    }
+  },
+
+  pullOllamaModel: async (modelName, baseUrl = null) => {
+    set({ pullingModel: modelName })
+    try {
+      const res = await api.post("/admin/ai/ollama/pull/", {
+        model: modelName,
+        ...(baseUrl ? { base_url: baseUrl } : {}),
+      })
+      const payload = res.data?.data || res.data
+      toast.success(`Model '${modelName}' pulled cleanly`)
+      await get().checkOllamaStatus(baseUrl)
+      return { success: true, data: payload }
+    } catch (error) {
+      toast.error(error?.response?.data?.error || `Failed to pull '${modelName}'`)
+      return { success: false }
+    } finally {
+      set({ pullingModel: null })
+    }
+  },
+
+  testOllamaConnection: async (baseUrl = null, model = null) => {
+    set({ testingOllama: true })
+    try {
+      const res = await api.post("/admin/ai/ollama/test/", {
+        ...(baseUrl ? { base_url: baseUrl } : {}),
+        ...(model ? { model } : {}),
+      })
+      const payload = res.data?.data || res.data
+      if (payload.connected && payload.model_installed && !payload.error) {
+        toast.success(
+          `Ollama OK (${payload.model}) — ping ${payload.ping_ms}ms, gen ${payload.generation_ms}ms`
+        )
+      } else if (payload.connected) {
+        toast.warning(payload.error || "Ollama reachable, model check incomplete")
+      } else {
+        toast.error(payload.error || "Cannot reach Ollama daemon")
+      }
+      return payload
+    } catch (error) {
+      toast.error(error?.response?.data?.error || "Ollama connection test failed")
+      return null
+    } finally {
+      set({ testingOllama: false })
+    }
+  },
+
+  // ======================
+  // PAGINATION HELPERS
+  // ======================
   fetchDashboardStats: async () => {
+    try {
+      const response = await api.get("/admin/dashboard/stats/")
+      set({ dashboardStats: response.data })
+    } catch (error) {
+      console.error(error)
+    }
+  },
 
-  try {
-
-    const response =
-      await api.get(
-        "/admin/dashboard/stats/"
-      )
-
+  fetchUsersByPage: async (page) => {
+    const response = await api.get(`/admin/users/?page=${page}`)
+    const count = response.data.count || 0
+    const pageSize = response.data.page_size || 50
     set({
-      dashboardStats:
-        response.data
+      users: response.data.results || [],
+      usersCount: count,
+      usersPageSize: pageSize,
+      usersTotalPages: response.data.total_pages || Math.max(1, Math.ceil(count / pageSize)),
+      usersNext: response.data.next,
+      usersPrevious: response.data.previous,
     })
+  },
 
-  } catch (error) {
-
-    console.error(error)
-  }
-},
-
-fetchUsersPage: async (url) => {
-
-  try {
-
-    const response =
-      await api.get(url)
-
+  fetchDisksByPage: async (page) => {
+    const response = await api.get(`/admin/disks/?page=${page}`)
+    const count = response.data.count || 0
+    const pageSize = response.data.page_size || 50
     set({
-      users:
-        response.data.results || [],
-
-      usersCount:
-        response.data.count || 0,
-
-      usersNext:
-        response.data.next,
-
-      usersPrevious:
-        response.data.previous,
+      disks: response.data.results || [],
+      disksCount: count,
+      disksPageSize: pageSize,
+      disksTotalPages: response.data.total_pages || Math.max(1, Math.ceil(count / pageSize)),
+      disksNext: response.data.next,
+      disksPrevious: response.data.previous,
     })
+  },
 
-  } catch (error) {
-
-    console.error(error)
-  }
-},
-fetchDisksPage: async (url) => {
-
-  try {
-
-    const response =
-      await api.get(url)
-
+  fetchBackupsByPage: async (page) => {
+    const response = await api.get(`/admin/backups/?page=${page}`)
+    const count = response.data.count || 0
+    const pageSize = response.data.page_size || 50
     set({
-      disks:
-        response.data.results || [],
-
-      disksCount:
-        response.data.count || 0,
-
-      disksNext:
-        response.data.next,
-
-      disksPrevious:
-        response.data.previous,
+      backups: response.data.results || [],
+      backupsCount: count,
+      backupsPageSize: pageSize,
+      backupsTotalPages: response.data.total_pages || Math.max(1, Math.ceil(count / pageSize)),
+      backupsNext: response.data.next,
+      backupsPrevious: response.data.previous,
     })
-
-  } catch (error) {
-
-    console.error(error)
-  }
-},
-fetchBackupsPage: async (url) => {
-
-  try {
-
-    const response =
-      await api.get(url)
-
-    set({
-      backups:
-        response.data.results || [],
-
-      backupsCount:
-        response.data.count || 0,
-
-      backupsNext:
-        response.data.next,
-
-      backupsPrevious:
-        response.data.previous,
-    })
-
-  } catch (error) {
-
-    console.error(error)
-  }
-},
-fetchUsersByPage: async (page) => {
-
-  const response =
-    await api.get(
-      `/admin/users/?page=${page}`
-    )
-
-  set({
-    users:
-      response.data.results,
-
-    usersCount:
-      response.data.count,
-
-    usersNext:
-      response.data.next,
-
-    usersPrevious:
-      response.data.previous,
-  })
-},
-fetchDisksByPage: async (page) => {
-
-  const response =
-    await api.get(
-      `/admin/disks/?page=${page}`
-    )
-
-set({
-  disks: response.data.results,
-  disksCount: response.data.count,
-  disksNext: response.data.next,
-  disksPrevious: response.data.previous,
-})
-},
-fetchBackupsByPage: async (page) => {
-
-  const response =
-    await api.get(
-      `/admin/backups/?page=${page}`
-    )
-
-  set({
-    backups:
-      response.data.results,
-
-    backupsCount:
-      response.data.count,
-
-    backupsNext:
-      response.data.next,
-
-    backupsPrevious:
-      response.data.previous,
-  })
-},
+  },
 }))

@@ -46,7 +46,7 @@ export default function ShareModal({
 
     return () => clearTimeout(delay)
 
-  }, [userSearch])
+  }, [userSearch, searchUsers])
 
   useEffect(() => {
 
@@ -54,7 +54,7 @@ export default function ShareModal({
       clearShareState()
     }
 
-  }, [open])
+  }, [open, clearShareState])
 
   return (
 

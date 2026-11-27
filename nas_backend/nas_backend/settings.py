@@ -25,12 +25,13 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/6.0/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.getenv("SECRET_KEY")
+SECRET_KEY = os.getenv("SECRET_KEY", "django-insecure-nas-dev-key-fallback-change-in-prod-xyz123456789")
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.getenv("DEBUG", "True").lower() in ("true", "1", "t")
 
-ALLOWED_HOSTS = []
+allowed_hosts_raw = os.getenv("ALLOWED_HOSTS", "*")
+ALLOWED_HOSTS = [h.strip() for h in allowed_hosts_raw.split(",") if h.strip()]
 
 
 # Application definition
@@ -147,12 +148,40 @@ STATICFILES_DIRS = [
     BASE_DIR / "static",
 ]
 
-from mongoengine import connect
-
-connect(
- db="nas_db",
- host=os.getenv("MONGO_URI")
+mongo_uri = os.getenv("MONGODB_URI") or os.getenv("MONGO_URI") or "mongodb://localhost:27017/nas_db"
+is_remote_mongo = mongo_uri.startswith("mongodb+srv://") or (
+    "localhost" not in mongo_uri and "127.0.0.1" not in mongo_uri
 )
+try:
+    from mongoengine import connect
+    from pymongo.read_preferences import ReadPreference
+
+    connect_kwargs = {
+        "db": "nas_db",
+        "host": mongo_uri,
+        "serverSelectionTimeoutMS": 10000 if is_remote_mongo else 2000,
+    }
+    if is_remote_mongo:
+        connect_kwargs.update({
+            "connectTimeoutMS": 10000,
+            "socketTimeoutMS": 20000,
+            "read_preference": ReadPreference.PRIMARY_PREFERRED,
+            "retryReads": True,
+            "retryWrites": True,
+        })
+    connect(**connect_kwargs)
+except Exception as e:
+    import logging
+    logging.getLogger("nas").warning(f"Initial MongoDB connection deferred or failed: {e}. Registering local fallback.")
+    try:
+        from mongoengine import connect
+        connect(
+            db="nas_db",
+            host="mongodb://127.0.0.1:27017/nas_db",
+            serverSelectionTimeoutMS=500
+        )
+    except Exception as e2:
+        logging.getLogger("nas").warning(f"Local fallback connection error: {e2}")
 
 SESSION_COOKIE_AGE = 60 * 60 * 24 * 7  # 7 days
 
@@ -160,26 +189,38 @@ SESSION_SAVE_EVERY_REQUEST = True
 
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:5173",
+    "http://127.0.0.1:5173",
     "http://127.0.0.1:8000",
     "http://localhost:8000",
 ]
 
 CSRF_TRUSTED_ORIGINS = [
     "http://localhost:5173",
+    "http://127.0.0.1:5173",
     "http://127.0.0.1:8000",
     "http://localhost:8000",
 ]
+
+extra_origins = [o.strip() for o in os.getenv("EXTRA_TRUSTED_ORIGINS", "").split(",") if o.strip()]
+if extra_origins:
+    CORS_ALLOWED_ORIGINS.extend(extra_origins)
+    CSRF_TRUSTED_ORIGINS.extend(extra_origins)
+
+# Allow self-hosted LAN mobile/tablet devices (e.g. http://192.168.x.x:5173 or :8000) when enabled
+if os.getenv("ALLOW_LAN_ORIGINS", "True").lower() in ("true", "1", "t"):
+    CORS_ALLOWED_ORIGIN_REGEXES = [
+        r"^https?://localhost(:\d+)?$",
+        r"^https?://127\.0\.0\.1(:\d+)?$",
+        r"^https?://192\.168\.\d+\.\d+(:\d+)?$",
+        r"^https?://10\.\d+\.\d+\.\d+(:\d+)?$",
+        r"^https?://172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+(:\d+)?$",
+    ]
 
 CORS_ALLOW_CREDENTIALS = True
 
 DATA_UPLOAD_MAX_MEMORY_SIZE = 1024 * 1024 * 1024  # 1 GB
 
 FILE_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024  # 10 MB
-
-ALLOWED_HOSTS = [
-    "127.0.0.1",
-    "localhost",
-]
 
 SESSION_COOKIE_SAMESITE = "Lax"
 

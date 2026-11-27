@@ -1,6 +1,7 @@
 import { create } from "zustand"
 import { persist } from "zustand/middleware"
 import api from "@/services/api"
+import { toast } from "sonner"
 import { storeAction } from "@/store/storeActions"
 import generateId from "@/utils/generateid.js"
 import {
@@ -10,6 +11,18 @@ import {
 
 
 const fetchControllers = new Map()
+
+function getCSRFTokenFromCookie() {
+  if (typeof document === "undefined") return null
+  const cookies = document.cookie.split(";")
+  for (let cookie of cookies) {
+    cookie = cookie.trim()
+    if (cookie.startsWith("csrftoken=")) {
+      return cookie.substring("csrftoken=".length)
+    }
+  }
+  return null
+}
 
 export const useFileStore = create(
   persist(
@@ -44,11 +57,76 @@ export const useFileStore = create(
       diskStatusLoading: false,
       hasActiveDisk: false,
       canAllocateDisk: false,
+
+      pagination: {
+        count: 0,
+        next: null,
+        previous: null,
+        currentPage: 1,
+        pageSize: 24,
+        totalPages: 1,
+      },
+
+      // Selection state for batch operations
+      selectedNodeIds: [],
+
+      // Trash (Recycle Bin)
+      trashNodes: [],
+      trashLoading: false,
+      trashPagination: {
+        count: 0,
+        next: null,
+        previous: null,
+        currentPage: 1,
+        pageSize: 24,
+        totalPages: 1,
+      },
+
+      // Starred
+      starredNodes: [],
+      starredLoading: false,
+      starredPagination: {
+        count: 0,
+        next: null,
+        previous: null,
+        currentPage: 1,
+        pageSize: 24,
+        totalPages: 1,
+      },
+
+      // User Tags
+      userTags: [],
+
+      // Quota & Health
+      userQuota: null,
+      diskHealth: null,
+
+      // Activity logs
+      activityLogs: [],
+      activityLoading: false,
+
+      // UI View, Sort, & Filter preferences
+      viewMode: "grid", // 'grid' | 'list'
+      sortBy: "name",   // 'name' | 'date' | 'size' | 'type'
+      sortOrder: "asc", // 'asc' | 'desc'
+      filterType: "all", // 'all' | 'folder' | 'image' | 'video' | 'audio' | 'document' | 'archive'
+
+      // AI States
+      aiLoading: false,
+      aiSearchResults: [],
+      aiSummary: null,
+      aiChatMessages: [],
+      aiDuplicates: [],
+      aiStatus: null,
+      aiAllFiles: [],
+
       sharedPagination: {
         count: 0,
         next: null,
         previous: null,
         currentPage: 1,
+        pageSize: 50,
+        totalPages: 1,
       },
 
       sharedByMePagination: {
@@ -56,6 +134,8 @@ export const useFileStore = create(
         next: null,
         previous: null,
         currentPage: 1,
+        pageSize: 50,
+        totalPages: 1,
       },
       // =========================
       // UPLOAD HELPERS
@@ -99,11 +179,14 @@ export const useFileStore = create(
 
       fetchNodes: async (
         parentId = null,
-        page = 1
+        page = 1,
+        pageSize = null
       ) => {
 
+        const effectivePageSize = pageSize || get().pagination.pageSize || 24
+
         const requestKey =
-          `${parentId || "root"}-${page}`
+          `${parentId || "root"}-${page}-${effectivePageSize}`
 
         if (fetchControllers.has(requestKey)) {
 
@@ -131,6 +214,7 @@ export const useFileStore = create(
             new URLSearchParams()
 
           params.append("page", page)
+          params.append("page_size", effectivePageSize)
 
           if (parentId) {
             params.append(
@@ -148,26 +232,26 @@ export const useFileStore = create(
               }
             )
 
-          set({
-            nodes:
-              response.data.results || [],
-            currentFolder:
-              parentId,
+          const count = response.data.count || 0
+          const resolvedPageSize = response.data.page_size || effectivePageSize
+          const totalPages = response.data.total_pages || Math.max(1, Math.ceil(count / resolvedPageSize))
+          const currentPage = response.data.current_page || page
+          const invalidParent = Boolean(response.data?.parent_not_found)
+
+          set((state) => ({
+            nodes: response.data.results || [],
+            currentFolder: invalidParent ? null : parentId,
+            folderStack: invalidParent ? [] : state.folderStack,
 
             pagination: {
-              count:
-                response.data.count || 0,
-
-              next:
-                response.data.next,
-
-              previous:
-                response.data.previous,
-
-              currentPage:
-                page,
+              count,
+              next: response.data.next,
+              previous: response.data.previous,
+              currentPage,
+              pageSize: resolvedPageSize,
+              totalPages,
             },
-          })
+          }))
 
         } catch (error) {
 
@@ -223,7 +307,8 @@ export const useFileStore = create(
 
       searchNodes: async (
         query,
-        page = 1
+        page = 1,
+        pageSize = null
       ) => {
 
         if (!query.trim()) {
@@ -232,6 +317,8 @@ export const useFileStore = create(
 
           return
         }
+
+        const effectivePageSize = pageSize || get().pagination.pageSize || 24
 
         set({
           searchLoading: true,
@@ -248,6 +335,7 @@ export const useFileStore = create(
 
           params.append("q", query)
           params.append("page", page)
+          params.append("page_size", effectivePageSize)
 
           if (currentFolder) {
 
@@ -262,22 +350,21 @@ export const useFileStore = create(
               `/search/?${params.toString()}`
             )
 
+          const count = response.data.count || 0
+          const resolvedPageSize = response.data.page_size || effectivePageSize
+          const totalPages = response.data.total_pages || Math.max(1, Math.ceil(count / resolvedPageSize))
+          const currentPage = response.data.current_page || page
+
           set({
-            nodes:
-              response.data.results || [],
+            nodes: response.data.results || [],
 
             pagination: {
-              count:
-                response.data.count || 0,
-
-              next:
-                response.data.next,
-
-              previous:
-                response.data.previous,
-
-              currentPage:
-                page,
+              count,
+              next: response.data.next,
+              previous: response.data.previous,
+              currentPage,
+              pageSize: resolvedPageSize,
+              totalPages,
             },
           })
 
@@ -314,7 +401,8 @@ export const useFileStore = create(
             )
 
             await get().fetchNodes(
-              get().currentFolder
+              get().currentFolder,
+              get().pagination.currentPage || 1
             )
           },
 
@@ -349,14 +437,16 @@ export const useFileStore = create(
             )
 
             await get().fetchNodes(
-              get().currentFolder
+              get().currentFolder,
+              get().pagination.currentPage || 1
             )
+            get().fetchUserQuota()
           },
 
           set,
 
           successMessage:
-            "Deleted successfully",
+            "Moved to trash",
 
           errorMessage:
             "Delete failed",
@@ -366,76 +456,914 @@ export const useFileStore = create(
       },
 
       // =========================
+      // RENAME & MOVE
+      // =========================
+
+      renameNode: async (nodeId, name) => {
+        return await storeAction({
+          action: async () => {
+            await api.patch(`/rename/${nodeId}/`, { name })
+            await get().fetchNodes(
+              get().currentFolder,
+              get().pagination.currentPage || 1
+            )
+          },
+          set,
+          successMessage: "Renamed successfully",
+          errorMessage: "Failed to rename",
+          showSuccess: true,
+        })
+      },
+
+      moveNode: async (nodeId, parentId) => {
+        return await storeAction({
+          action: async () => {
+            await api.patch(`/move/${nodeId}/`, {
+              parent_id: parentId || null,
+            })
+            await get().fetchNodes(
+              get().currentFolder,
+              get().pagination.currentPage || 1
+            )
+          },
+          set,
+          successMessage: "Moved successfully",
+          errorMessage: "Failed to move node",
+          showSuccess: true,
+        })
+      },
+
+      // =========================
+      // SELECTION (BATCH)
+      // =========================
+
+      toggleSelectNode: (nodeId) => {
+        const { selectedNodeIds } = get()
+        if (selectedNodeIds.includes(nodeId)) {
+          set({
+            selectedNodeIds: selectedNodeIds.filter((id) => id !== nodeId),
+          })
+        } else {
+          set({
+            selectedNodeIds: [...selectedNodeIds, nodeId],
+          })
+        }
+      },
+
+      selectAllNodes: (nodeIds) => {
+        set({ selectedNodeIds: nodeIds || [] })
+      },
+
+      clearSelection: () => {
+        set({ selectedNodeIds: [] })
+      },
+
+      batchDelete: async (nodeIds) => {
+        const ids = nodeIds || get().selectedNodeIds
+        if (!ids.length) return
+        return await storeAction({
+          action: async () => {
+            await api.post("/nodes/batch-delete/", { node_ids: ids })
+            get().clearSelection()
+            await get().fetchNodes(
+              get().currentFolder,
+              get().pagination.currentPage || 1
+            )
+            get().fetchUserQuota()
+          },
+          set,
+          successMessage: `Deleted ${ids.length} items`,
+          errorMessage: "Failed to batch delete",
+          showSuccess: true,
+        })
+      },
+
+      batchMove: async (nodeIds, targetFolderId) => {
+        const ids = nodeIds || get().selectedNodeIds
+        if (!ids.length) return
+        return await storeAction({
+          action: async () => {
+            await api.post("/nodes/batch-move/", {
+              node_ids: ids,
+              target_parent_id: targetFolderId || null,
+            })
+            get().clearSelection()
+            await get().fetchNodes(
+              get().currentFolder,
+              get().pagination.currentPage || 1
+            )
+          },
+          set,
+          successMessage: `Moved ${ids.length} items`,
+          errorMessage: "Failed to batch move",
+          showSuccess: true,
+        })
+      },
+
+      batchDownload: async (nodeIds) => {
+        const ids = nodeIds || get().selectedNodeIds
+        if (!ids.length) return
+        try {
+          toast.info("Preparing ZIP archive...")
+          const response = await api.post(
+            "/nodes/batch-download/",
+            { node_ids: ids },
+            { responseType: "blob" }
+          )
+          const blobUrl = URL.createObjectURL(response.data)
+          const link = document.createElement("a")
+          link.href = blobUrl
+          link.download = `nas_batch_${Date.now()}.zip`
+          document.body.appendChild(link)
+          link.click()
+          link.remove()
+          URL.revokeObjectURL(blobUrl)
+          toast.success("Download started")
+        } catch (error) {
+          console.error(error)
+          toast.error("Failed to download ZIP")
+        }
+      },
+
+      // =========================
+      // VIEW, SORT & FILTER
+      // =========================
+
+      setViewMode: (mode) => set({ viewMode: mode }),
+      setSortBy: (sortBy) =>
+        set((state) => ({
+          sortBy,
+          sortOrder: state.sortBy === sortBy && state.sortOrder === "asc" ? "desc" : "asc",
+        })),
+      setSortOrder: (sortOrder) => set({ sortOrder }),
+      setFilterType: (filterType) => set({ filterType }),
+      clearActivityLogs: () => set({ activityLogs: [] }),
+
+      // =========================
+      // TRASH (RECYCLE BIN)
+      // =========================
+
+      fetchTrashNodes: async (page = 1, pageSize = null) => {
+        const effectivePageSize = pageSize || get().trashPagination.pageSize || 24
+        set({ trashLoading: true })
+        try {
+          const response = await api.get(`/trash/?page=${page}&page_size=${effectivePageSize}`)
+          const list = Array.isArray(response.data)
+            ? response.data
+            : Array.isArray(response.data?.results)
+            ? response.data.results
+            : []
+          const count = response.data?.count ?? list.length
+          const resolvedPageSize = response.data?.page_size || effectivePageSize
+          const totalPages = response.data?.total_pages || Math.max(1, Math.ceil(count / resolvedPageSize))
+          set({
+            trashNodes: list,
+            trashPagination: {
+              count,
+              next: response.data?.next || null,
+              previous: response.data?.previous || null,
+              currentPage: response.data?.current_page || page,
+              pageSize: resolvedPageSize,
+              totalPages,
+            },
+          })
+        } catch (error) {
+          console.error(error)
+          toast.error("Failed to load trash")
+          set({ trashNodes: [] })
+        } finally {
+          set({ trashLoading: false })
+        }
+      },
+
+      restoreTrashNode: async (nodeId) => {
+        return await storeAction({
+          action: async () => {
+            await api.post(`/trash/${nodeId}/restore/`)
+            await get().fetchTrashNodes(get().trashPagination.currentPage || 1)
+            await get().fetchNodes(get().currentFolder, get().pagination.currentPage || 1)
+          },
+          set,
+          successMessage: "Restored successfully",
+          errorMessage: "Failed to restore item",
+          showSuccess: true,
+        })
+      },
+
+      deleteTrashNode: async (nodeId) => {
+        return await storeAction({
+          action: async () => {
+            await api.delete(`/trash/${nodeId}/delete/`)
+            await get().fetchTrashNodes(get().trashPagination.currentPage || 1)
+            get().fetchUserQuota()
+          },
+          set,
+          successMessage: "Permanently deleted",
+          errorMessage: "Failed to permanently delete item",
+          showSuccess: true,
+        })
+      },
+
+      emptyTrash: async () => {
+        return await storeAction({
+          action: async () => {
+            await api.delete("/trash/")
+            set({
+              trashNodes: [],
+              trashPagination: { count: 0, next: null, previous: null, currentPage: 1, pageSize: 50, totalPages: 1 },
+            })
+            get().fetchUserQuota()
+          },
+          set,
+          successMessage: "Trash emptied",
+          errorMessage: "Failed to empty trash",
+          showSuccess: true,
+        })
+      },
+
+      batchRestoreTrash: async (nodeIds = [], onProgress = null) => {
+        if (!nodeIds.length) return { success: true, restored: 0 }
+        let restored = 0
+        for (let i = 0; i < nodeIds.length; i++) {
+          onProgress?.({ current: i + 1, total: nodeIds.length })
+          try {
+            await api.post(`/trash/${nodeIds[i]}/restore/`)
+            restored++
+          } catch (error) {
+            console.error(error)
+          }
+        }
+        await Promise.all([
+          get().fetchTrashNodes(get().trashPagination.currentPage || 1),
+          get().fetchNodes(get().currentFolder, get().pagination.currentPage || 1),
+        ])
+        if (restored > 0) {
+          toast.success(`Restored ${restored} item${restored === 1 ? "" : "s"}`)
+        } else {
+          toast.error("Failed to restore selected items")
+        }
+        return { success: restored > 0, restored }
+      },
+
+      batchDeleteTrash: async (nodeIds = [], onProgress = null) => {
+        if (!nodeIds.length) return { success: true, deleted: 0 }
+        let deleted = 0
+        for (let i = 0; i < nodeIds.length; i++) {
+          onProgress?.({ current: i + 1, total: nodeIds.length })
+          try {
+            await api.delete(`/trash/${nodeIds[i]}/delete/`)
+            deleted++
+          } catch (error) {
+            console.error(error)
+          }
+        }
+        await get().fetchTrashNodes(get().trashPagination.currentPage || 1)
+        get().fetchUserQuota()
+        if (deleted > 0) {
+          toast.success(`Permanently deleted ${deleted} item${deleted === 1 ? "" : "s"}`)
+        } else {
+          toast.error("Failed to permanently delete selected items")
+        }
+        return { success: deleted > 0, deleted }
+      },
+
+      // =========================
+      // STARRED
+      // =========================
+
+      fetchStarredNodes: async (page = 1, pageSize = null) => {
+        const effectivePageSize = pageSize || get().starredPagination.pageSize || 24
+        set({ starredLoading: true })
+        try {
+          const response = await api.get(`/nodes/starred/?page=${page}&page_size=${effectivePageSize}`)
+          const list = Array.isArray(response.data)
+            ? response.data
+            : Array.isArray(response.data?.results)
+            ? response.data.results
+            : []
+          const count = response.data?.count ?? list.length
+          const resolvedPageSize = response.data?.page_size || effectivePageSize
+          const totalPages = response.data?.total_pages || Math.max(1, Math.ceil(count / resolvedPageSize))
+          set({
+            starredNodes: list,
+            starredPagination: {
+              count,
+              next: response.data?.next || null,
+              previous: response.data?.previous || null,
+              currentPage: response.data?.current_page || page,
+              pageSize: resolvedPageSize,
+              totalPages,
+            },
+          })
+        } catch (error) {
+          console.error(error)
+          toast.error("Failed to load starred files")
+          set({ starredNodes: [] })
+        } finally {
+          set({ starredLoading: false })
+        }
+      },
+
+      toggleStar: async (nodeId) => {
+        try {
+          const response = await api.post(`/nodes/${nodeId}/star/`)
+          const payload = response.data?.data ?? response.data
+          const isStarred = Boolean(payload?.is_starred)
+          set((state) => {
+            const fullNode = state.nodes.find((n) => n.id === nodeId)
+            const alreadyInStarred = state.starredNodes.some((n) => n.id === nodeId)
+            return {
+              nodes: state.nodes.map((n) =>
+                n.id === nodeId ? { ...n, is_starred: isStarred } : n
+              ),
+              starredNodes: isStarred
+                ? alreadyInStarred
+                  ? state.starredNodes.map((n) =>
+                      n.id === nodeId ? { ...n, is_starred: true } : n
+                    )
+                  : fullNode
+                  ? [{ ...fullNode, is_starred: true }, ...state.starredNodes]
+                  : state.starredNodes
+                : state.starredNodes.filter((n) => n.id !== nodeId),
+              previewFile:
+                state.previewFile?.id === nodeId
+                  ? { ...state.previewFile, is_starred: isStarred }
+                  : state.previewFile,
+            }
+          })
+          toast.success(isStarred ? "Added to Starred" : "Removed from Starred")
+        } catch (error) {
+          console.error(error)
+          toast.error("Failed to update star")
+        }
+      },
+
+      // =========================
+      // TAGS
+      // =========================
+
+      fetchUserTags: async () => {
+        try {
+          const response = await api.get("/tags/")
+          const payload = response.data?.data ?? response.data
+          const tags = Array.isArray(payload?.tags)
+            ? payload.tags
+            : Array.isArray(payload)
+            ? payload
+            : []
+          set({ userTags: tags })
+        } catch (error) {
+          console.error(error)
+          set({ userTags: [] })
+        }
+      },
+
+      updateNodeTags: async (nodeId, tags) => {
+        try {
+          const response = await api.post(`/nodes/${nodeId}/tags/`, { tags })
+          const payload = response.data?.data ?? response.data
+          const updatedTags = Array.isArray(payload?.tags) ? payload.tags : tags
+          set((state) => ({
+            nodes: state.nodes.map((n) =>
+              n.id === nodeId ? { ...n, tags: updatedTags } : n
+            ),
+            previewFile:
+              state.previewFile?.id === nodeId
+                ? { ...state.previewFile, tags: updatedTags }
+                : state.previewFile,
+          }))
+          toast.success("Tags updated")
+        } catch (error) {
+          console.error(error)
+          toast.error("Failed to update tags")
+        }
+      },
+
+      // =========================
+      // PUBLIC SHARE
+      // =========================
+
+      createPublicShare: async (shareData) => {
+        try {
+          const response = await api.post("/public/shares/", shareData)
+          toast.success("Public share link created!")
+          return response.data?.data ?? response.data
+        } catch (error) {
+          console.error(error)
+          toast.error("Failed to create public link")
+          throw error
+        }
+      },
+
+      fetchPublicShares: async (nodeId) => {
+        try {
+          const params = nodeId ? `?node_id=${nodeId}` : ""
+          const response = await api.get(`/public/shares/${params}`)
+          const payload = response.data?.data ?? response.data
+          return Array.isArray(payload)
+            ? payload
+            : Array.isArray(payload?.results)
+            ? payload.results
+            : []
+        } catch (error) {
+          console.error(error)
+          return []
+        }
+      },
+
+      revokePublicShare: async (shareId) => {
+        try {
+          await api.delete(`/public/shares/${shareId}/revoke/`)
+          toast.success("Public share link revoked")
+        } catch (error) {
+          console.error(error)
+        }
+      },
+
+      // =========================
+      // AI ASSISTANT FEATURES
+      // =========================
+
+      aiSemanticSearch: async (query) => {
+        set({ aiLoading: true })
+        try {
+          const response = await api.post("/ai/semantic-search/", { query, q: query })
+          const results = Array.isArray(response.data?.data)
+            ? response.data.data
+            : Array.isArray(response.data?.results)
+            ? response.data.results
+            : Array.isArray(response.data)
+            ? response.data
+            : []
+          set({ aiSearchResults: results })
+          return results
+        } catch (error) {
+          console.warn("AI search warning:", error?.message || error)
+          toast.error("AI Semantic search failed")
+          return []
+        } finally {
+          set({ aiLoading: false })
+        }
+      },
+
+      fetchAllFilesForAI: async () => {
+        try {
+          const response = await api.get("/nodes/?type=FILE&all_files=true&page_size=200")
+          const files = Array.isArray(response.data?.results)
+            ? response.data.results
+            : Array.isArray(response.data)
+            ? response.data
+            : []
+          set({ aiAllFiles: files })
+          return files
+        } catch (error) {
+          console.warn("Failed to load files for AI Suite:", error?.message || error)
+          return []
+        }
+      },
+
+      aiSummarize: async (nodeId) => {
+        set({ aiLoading: true })
+        try {
+          const response = await api.post(`/ai/summarize/${nodeId}/`, { node_id: nodeId, file_id: nodeId })
+          const data = response.data?.data || response.data
+          const summary = data?.summary || data?.ai_summary
+          const tags = data?.suggested_tags || data?.ai_tags
+          const updateNode = (n) =>
+            n.id === nodeId
+              ? {
+                  ...n,
+                  ai_summary: summary || n.ai_summary,
+                  ai_tags: tags || n.ai_tags,
+                }
+              : n
+          set((state) => ({
+            aiSummary: data,
+            nodes: state.nodes.map(updateNode),
+            aiAllFiles: state.aiAllFiles.map(updateNode),
+            previewFile:
+              state.previewFile?.id === nodeId
+                ? {
+                    ...state.previewFile,
+                    ai_summary: summary || state.previewFile.ai_summary,
+                    ai_tags: tags || state.previewFile.ai_tags,
+                  }
+                : state.previewFile,
+          }))
+          toast.success("Summary generated!")
+          return data
+        } catch (error) {
+          console.warn("AI summarize warning:", error?.message || error)
+          const errDetail =
+            error?.response?.data?.error ||
+            error?.response?.data?.message ||
+            "Failed to generate AI summary"
+          toast.error(errDetail)
+        } finally {
+          set({ aiLoading: false })
+        }
+      },
+
+      aiChat: async (message, nodeIds = []) => {
+        const userMsg = { role: "user", content: message, timestamp: new Date().toISOString() }
+        set((state) => ({
+          aiChatMessages: [...state.aiChatMessages, userMsg],
+          aiLoading: true,
+        }))
+        try {
+          const response = await api.post("/ai/chat/", {
+            message,
+            question: message,
+            node_ids: nodeIds,
+          })
+          const data = response.data?.data || response.data
+          const sources = data?.sources || data?.citations || []
+          const botMsg = {
+            role: "assistant",
+            content: data?.answer || "No response generated.",
+            sources: sources,
+            citations: sources,
+            model: data?.model || "ai",
+            timestamp: new Date().toISOString(),
+          }
+          set((state) => ({
+            aiChatMessages: [...state.aiChatMessages, botMsg],
+          }))
+          return botMsg
+        } catch (error) {
+          console.warn("AI chat warning:", error?.message || error)
+          const errorMsg = {
+            role: "assistant",
+            content: "Sorry, I encountered an error answering your question. Please ensure your files are uploaded and indexed.",
+            timestamp: new Date().toISOString(),
+          }
+          set((state) => ({
+            aiChatMessages: [...state.aiChatMessages, errorMsg],
+          }))
+        } finally {
+          set({ aiLoading: false })
+        }
+      },
+
+      aiChatStream: async (message, nodeIds = []) => {
+        const userMsg = { role: "user", content: message, timestamp: new Date().toISOString() }
+        const assistantId = generateId()
+        const placeholderMsg = {
+          id: assistantId,
+          role: "assistant",
+          content: "",
+          sources: [],
+          citations: [],
+          streaming: true,
+          timestamp: new Date().toISOString(),
+        }
+        set((state) => ({
+          aiChatMessages: [...state.aiChatMessages, userMsg, placeholderMsg],
+          aiLoading: true,
+        }))
+
+        const updateAssistant = (updater) => {
+          set((state) => ({
+            aiChatMessages: state.aiChatMessages.map((m) =>
+              m.id === assistantId ? updater(m) : m
+            ),
+          }))
+        }
+
+        try {
+          const baseURL = api.defaults.baseURL || (import.meta.env.DEV ? "http://localhost:8000/api" : "/api")
+          const csrfToken = getCSRFTokenFromCookie()
+          const res = await fetch(`${baseURL}/ai/chat/stream/`, {
+            method: "POST",
+            credentials: "include",
+            headers: {
+              "Content-Type": "application/json",
+              ...(csrfToken ? { "X-CSRFToken": csrfToken } : {}),
+            },
+            body: JSON.stringify({
+              message,
+              question: message,
+              node_ids: nodeIds,
+            }),
+          })
+
+          if (!res.ok || !res.body) {
+            const response = await api.post("/ai/chat/", {
+              message,
+              question: message,
+              node_ids: nodeIds,
+            })
+            const data = response.data?.data || response.data
+            const sources = data?.sources || data?.citations || []
+            updateAssistant((m) => ({
+              ...m,
+              content: data?.answer || "No response generated.",
+              sources,
+              citations: sources,
+              model: data?.model || "ai",
+              streaming: false,
+            }))
+            return
+          }
+
+          const reader = res.body.getReader()
+          const decoder = new TextDecoder()
+          let buffer = ""
+
+          while (true) {
+            const { value, done } = await reader.read()
+            if (done) break
+            buffer += decoder.decode(value, { stream: true })
+            const events = buffer.split("\n\n")
+            buffer = events.pop() || ""
+
+            for (const rawEvent of events) {
+              const lines = rawEvent.split("\n")
+              for (const line of lines) {
+                if (!line.startsWith("data: ")) continue
+                const jsonStr = line.slice(6).trim()
+                if (!jsonStr) continue
+                try {
+                  const evt = JSON.parse(jsonStr)
+                  if (evt.type === "meta") {
+                    const sources = evt.sources || evt.citations || []
+                    updateAssistant((m) => ({
+                      ...m,
+                      sources,
+                      citations: sources,
+                      model: evt.model || m.model,
+                    }))
+                  } else if (evt.type === "token") {
+                    updateAssistant((m) => ({
+                      ...m,
+                      content: (m.content || "") + (evt.delta || ""),
+                    }))
+                  } else if (evt.type === "replace") {
+                    updateAssistant((m) => ({
+                      ...m,
+                      content: evt.content || m.content,
+                    }))
+                  } else if (evt.type === "done") {
+                    const sources = evt.sources || evt.citations
+                    updateAssistant((m) => ({
+                      ...m,
+                      content: evt.answer ?? m.content,
+                      sources: sources || m.sources,
+                      citations: sources || m.citations,
+                      model: evt.model || m.model,
+                      streaming: false,
+                    }))
+                  }
+                } catch {
+                  // Ignore malformed partial SSE frame
+                }
+              }
+            }
+          }
+
+          updateAssistant((m) => ({
+            ...m,
+            streaming: false,
+            content: m.content || "No response generated.",
+          }))
+        } catch (error) {
+          console.warn("AI chat stream warning:", error?.message || error)
+          updateAssistant((m) => ({
+            ...m,
+            streaming: false,
+            content:
+              m.content ||
+              "Sorry, I encountered an error answering your question. Please ensure your files are uploaded and indexed.",
+          }))
+        } finally {
+          set({ aiLoading: false })
+        }
+      },
+
+      clearAiChat: () => {
+        set({ aiChatMessages: [] })
+      },
+
+      aiScanDuplicates: async () => {
+        set({ aiLoading: true })
+        try {
+          const response = await api.get("/ai/duplicates/")
+          const resData = response.data?.data || response.data
+          const dupes = Array.isArray(resData?.groups)
+            ? resData.groups
+            : Array.isArray(resData?.duplicates)
+            ? resData.duplicates
+            : Array.isArray(resData)
+            ? resData
+            : []
+          set({ aiDuplicates: dupes })
+          if (dupes.length === 0) {
+            toast.info("Storage is optimized! No duplicate files detected.")
+          } else {
+            toast.success(`Found ${dupes.length} duplicate file group${dupes.length > 1 ? "s" : ""}!`)
+          }
+          return dupes
+        } catch (error) {
+          console.warn("AI scan duplicates warning:", error?.message || error)
+          toast.error("Failed to scan duplicates")
+          set({ aiDuplicates: [] })
+        } finally {
+          set({ aiLoading: false })
+        }
+      },
+
+      aiOcr: async (nodeId) => {
+        set({ aiLoading: true })
+        try {
+          toast.info("Scanning document for OCR text...")
+          const response = await api.post(`/ai/ocr/${nodeId}/`, { node_id: nodeId, file_id: nodeId })
+          const data = response.data?.data || response.data
+          if (data?.detected) {
+            toast.success(data?.message || "OCR extraction complete!")
+          } else {
+            toast.warning(data?.message || "No readable text detected in this file.")
+          }
+          const updateNode = (n) =>
+            n.id === nodeId
+              ? {
+                  ...n,
+                  ocr_text: data?.detected ? data?.ocr_text || "" : "",
+                  ai_tags: data?.ai_tags || n.ai_tags,
+                }
+              : n
+          set((state) => ({
+            nodes: state.nodes.map(updateNode),
+            aiAllFiles: state.aiAllFiles.map(updateNode),
+            previewFile:
+              state.previewFile?.id === nodeId
+                ? {
+                    ...state.previewFile,
+                    ocr_text: data?.detected ? data?.ocr_text || "" : "",
+                    ai_tags: data?.ai_tags || state.previewFile.ai_tags,
+                  }
+                : state.previewFile,
+          }))
+          return data
+        } catch (error) {
+          console.warn("AI OCR warning:", error?.message || error)
+          toast.error(error?.response?.data?.error || "Failed to extract OCR text")
+        } finally {
+          set({ aiLoading: false })
+        }
+      },
+
+      aiAutoTag: async (nodeId) => {
+        set({ aiLoading: true })
+        try {
+          const response = await api.post(`/ai/auto-tag/${nodeId}/`, { node_id: nodeId, file_id: nodeId })
+          const data = response.data?.data || response.data
+          const tags = data?.ai_tags || data?.tags || []
+          toast.success("Auto-tagged successfully!")
+          const updateNode = (n) =>
+            n.id === nodeId
+              ? {
+                  ...n,
+                  tags: tags.length ? tags : n.tags,
+                  ai_tags: tags.length ? tags : n.ai_tags,
+                }
+              : n
+          set((state) => ({
+            nodes: state.nodes.map(updateNode),
+            aiAllFiles: state.aiAllFiles.map(updateNode),
+          }))
+          return data
+        } catch (error) {
+          console.warn("AI autotag warning:", error?.message || error)
+          toast.error("Auto-tagging failed")
+        } finally {
+          set({ aiLoading: false })
+        }
+      },
+
+      fetchAiStatus: async () => {
+        try {
+          const response = await api.get("/ai/status/")
+          const data = response.data?.data || response.data
+          set({ aiStatus: data })
+          return data
+        } catch (error) {
+          console.warn("AI status fetch warning:", error?.message || error)
+          set({
+            aiStatus: {
+              ai_engine: "local_nlp",
+              engine_label: "Local Salience NLP (Offline)",
+              ollama_connected: false,
+              model: "local_nlp",
+            },
+          })
+        }
+      },
+
+      // =========================
+      // QUOTA, HEALTH, & ACTIVITY
+      // =========================
+
+      fetchUserQuota: async () => {
+        try {
+          const response = await api.get("/user/quota/")
+          set({ userQuota: response.data })
+          return response.data
+        } catch (error) {
+          console.error(error)
+        }
+      },
+
+      fetchDiskHealth: async () => {
+        try {
+          const response = await api.get("/disks/health/")
+          const payload = response.data
+          const disks = Array.isArray(payload?.disks)
+            ? payload.disks
+            : Array.isArray(payload)
+            ? payload
+            : []
+          set({ diskHealth: disks })
+          return payload
+        } catch (error) {
+          console.warn("Disk health check unavailable:", error?.message || error)
+          set({ diskHealth: [] })
+          return { disks: [] }
+        }
+      },
+
+      fetchActivityLogs: async () => {
+        set({ activityLoading: true })
+        try {
+          const response = await api.get("/activity/")
+          const logs = Array.isArray(response.data)
+            ? response.data
+            : Array.isArray(response.data?.results)
+            ? response.data.results
+            : []
+          set({ activityLogs: logs })
+        } catch (error) {
+          console.error(error)
+          set({ activityLogs: [] })
+        } finally {
+          set({ activityLoading: false })
+        }
+      },
+
+      // =========================
       // SHARED
       // =========================
 
       fetchSharedNodes: async (page = 1) => {
+        try {
+          const response = await api.get(`/shared/?page=${page}`)
+          const count = response.data.count || 0
+          const pageSize = response.data.page_size || 50
+          const totalPages = response.data.total_pages || Math.max(1, Math.ceil(count / pageSize))
 
-        const response =
-          await api.get(
-            `/shared/?page=${page}`
-          )
-
-        set({
-          sharedNodes:
-            response.data.results || [],
-
-          sharedPagination: {
-            count:
-              response.data.count || 0,
-
-            next:
-              response.data.next,
-
-            previous:
-              response.data.previous,
-
-            currentPage: page,
-          },
-        })
+          set({
+            sharedNodes: response.data.results || [],
+            sharedPagination: {
+              count,
+              next: response.data.next,
+              previous: response.data.previous,
+              currentPage: response.data.current_page || page,
+              pageSize,
+              totalPages,
+            },
+          })
+        } catch (error) {
+          console.error(error)
+          set({ sharedNodes: [] })
+        }
       },
       fetchSharedByMeNodes: async (page = 1) => {
         try {
-
-          const response = await api.get(
-            `/share/my/?page=${page}`
-          )
+          const response = await api.get(`/share/my/?page=${page}`)
+          const count = response.data.count || 0
+          const pageSize = response.data.page_size || 50
+          const totalPages = response.data.total_pages || Math.max(1, Math.ceil(count / pageSize))
 
           set({
-            sharedByMeNodes:
-              response.data.results || [],
-
-            pagination: {
-              count:
-                response.data.count || 0,
-
-              next:
-                response.data.next,
-
-              previous:
-                response.data.previous,
-
-              currentPage: page,
-            }
+            sharedByMeNodes: response.data.results || [],
+            sharedByMePagination: {
+              count,
+              next: response.data.next,
+              previous: response.data.previous,
+              currentPage: response.data.current_page || page,
+              pageSize,
+              totalPages,
+            },
           })
-
         } catch (error) {
-
           console.error(error)
         }
       },
-      unshareNode: async (
-        shareId
-      ) => {
+      unshareNode: async (shareId) => {
         return await storeAction({
-
           action: async () => {
-            await api.delete(
-              `/share/${shareId}/`
-            )
-
+            await api.delete(`/share/${shareId}/`)
             await get().fetchSharedByMeNodes(
-              get().pagination.currentPage
+              get().sharedByMePagination.currentPage || 1
             )
           },
 
@@ -499,7 +1427,8 @@ export const useFileStore = create(
       // =========================
       uploadFile: async (
         file,
-        parentId = null
+        parentId = null,
+        conflictMode = "fail"
       ) => {
 
         const localId =
@@ -580,6 +1509,7 @@ export const useFileStore = create(
                 chunk_size: chunkSize,
                 file_hash: hash,
                 parent_id: parentId,
+                conflict_mode: conflictMode,
               }
             )
 
@@ -601,6 +1531,21 @@ export const useFileStore = create(
           )
 
         } catch (error) {
+          const errCode = error?.response?.data?.code
+          const errMsg =
+            error?.response?.data?.error ||
+            error?.response?.data?.detail ||
+            error?.message ||
+            "Upload failed"
+
+          if (errCode === "FILE_EXISTS" || /already exists/i.test(errMsg)) {
+            get().updateUpload(localId, {
+              status: "conflict",
+              error: errMsg,
+            })
+            toast.warning(`"${file.name}" already exists. Choose Keep Both or Overwrite.`)
+            return
+          }
 
           console.error("upload error-", error)
 
@@ -608,10 +1553,54 @@ export const useFileStore = create(
             localId,
             {
               status: "failed",
-              error:
-                error.message,
+              error: errMsg,
             }
           )
+        }
+      },
+
+      resolveUploadConflict: async (localId, conflictMode = "keep_both") => {
+        const upload = get().getUpload(localId)
+        if (!upload || !upload.file) return
+
+        try {
+          get().updateUpload(localId, {
+            status: "initiating",
+            error: null,
+          })
+
+          const hash = upload.hash || (await sha256(upload.file))
+          const chunks = createChunks(upload.file)
+          const chunkSize = chunks[0]?.size || upload.file.size
+
+          const initiateResponse = await api.post("/upload/initiate/", {
+            filename: upload.name,
+            total_size: upload.size,
+            total_chunks: chunks.length,
+            chunk_size: chunkSize,
+            file_hash: hash,
+            parent_id: upload.parentId ?? null,
+            conflict_mode: conflictMode,
+          })
+
+          get().updateUpload(localId, {
+            hash,
+            totalChunks: chunks.length,
+            uploadId: initiateResponse.data.upload_id,
+            status: "uploading",
+          })
+
+          await get().uploadChunks(localId)
+        } catch (error) {
+          const errMsg =
+            error?.response?.data?.error ||
+            error?.response?.data?.detail ||
+            error?.message ||
+            "Upload conflict resolution failed"
+          get().updateUpload(localId, {
+            status: "failed",
+            error: errMsg,
+          })
         }
       },
 
@@ -720,8 +1709,21 @@ export const useFileStore = create(
 
           console.error(error)
 
+          let errMsg = "Failed to load preview"
+          if (error?.response?.data instanceof Blob) {
+            try {
+              const txt = await error.response.data.text()
+              const parsed = JSON.parse(txt)
+              errMsg = parsed?.error || parsed?.detail || errMsg
+            } catch {
+              // ignore non-JSON blob error
+            }
+          } else {
+            errMsg = error?.response?.data?.error || error?.response?.data?.detail || errMsg
+          }
+
           set({
-            previewError: "Failed to load preview",
+            previewError: errMsg,
           })
 
         } finally {
@@ -941,37 +1943,6 @@ export const useFileStore = create(
           }
       },
 
-            renameNode: async (
-        nodeId,
-        name
-      ) => {
-
-        return await storeAction({
-
-          action: async () => {
-
-            await api.patch(
-              `/rename/${nodeId}/`,
-              { name }
-            )
-
-            await get().fetchNodes(
-              get().currentFolder
-            )
-          },
-
-          set,
-
-          successMessage:
-            "Renamed successfully",
-
-          errorMessage:
-            "Rename failed",
-
-          showSuccess: true,
-        })
-      },
-
       cancelUpload: async (
         localId
       ) => {
@@ -1020,39 +1991,6 @@ export const useFileStore = create(
         }
       },
 
-            moveNode: async (
-        nodeId,
-        parentId
-      ) => {
-
-        return await storeAction({
-
-          action: async () => {
-
-            await api.patch(
-              `/move/${nodeId}/`,
-              {
-                parent_id:
-                  parentId
-              }
-            )
-
-            await get().fetchNodes(
-              get().currentFolder
-            )
-          },
-
-          set,
-
-          successMessage:
-            "Moved successfully",
-
-          errorMessage:
-            "Move failed",
-
-          showSuccess: true,
-        })
-      },
       syncUploadStatus: async (
         localId
       ) => {
@@ -1098,7 +2036,31 @@ export const useFileStore = create(
       // DOWNLOAD
       // =========================
 
+      downloadFolder: async (folder) => {
+        try {
+          const response = await api.get(
+            `/download/folder/${folder.id}/`,
+            { responseType: "blob" }
+          )
+          const blobUrl = URL.createObjectURL(response.data)
+          const link = document.createElement("a")
+          link.href = blobUrl
+          link.download = `${folder.name || "folder"}.zip`
+          document.body.appendChild(link)
+          link.click()
+          link.remove()
+          URL.revokeObjectURL(blobUrl)
+          toast.success(`Downloaded "${folder.name}.zip"`)
+        } catch (error) {
+          console.error(error)
+          toast.error("Failed to download folder archive")
+        }
+      },
+
       downloadFile: async (file) => {
+        if (file?.type === "FOLDER") {
+          return get().downloadFolder(file)
+        }
 
         try {
 
@@ -1141,6 +2103,19 @@ export const useFileStore = create(
         } catch (error) {
 
           console.error(error)
+          let errMsg = "Failed to download file"
+          if (error?.response?.data instanceof Blob) {
+            try {
+              const txt = await error.response.data.text()
+              const parsed = JSON.parse(txt)
+              errMsg = parsed?.error || parsed?.detail || errMsg
+            } catch {
+              // ignore non-JSON blob error
+            }
+          } else {
+            errMsg = error?.response?.data?.error || error?.response?.data?.detail || errMsg
+          }
+          toast.error(errMsg)
         }
       },
 
@@ -1223,12 +2198,6 @@ export const useFileStore = create(
             showSuccess: true,
           })
         },
-        pagination: {
-        count: 0,
-        next: null,
-        previous: null,
-        currentPage: 1,
-      },
 
       setPage: (page) => {
         set((state) => ({
@@ -1360,20 +2329,18 @@ export const useFileStore = create(
               (completed * 100) / chunks.length
             )
 
-          const elapsed =
-            (Date.now() -
-              startTime) /
-            1000
+          const elapsed = Math.max(
+            (Date.now() - startTime) / 1000,
+            0.1
+          )
 
           const speed =
             uploadedBytes /
             elapsed
 
-          const remaining =
-            (
-              file.size -
-              uploadedBytes
-            ) / speed
+          const remaining = speed > 0
+            ? Math.max(0, (file.size - uploadedBytes) / speed)
+            : 0
 
           get().updateUpload(
             localId,
@@ -1430,8 +2397,10 @@ export const useFileStore = create(
 
       }, 5000)
       await get().fetchNodes(
-        get().currentFolder
+        get().currentFolder,
+        get().pagination.currentPage || 1
       )
+      get().fetchUserQuota()
     },
     resetStore: () => {
 
@@ -1472,7 +2441,59 @@ export const useFileStore = create(
           next: null,
           previous: null,
           currentPage: 1,
+          pageSize: 50,
+          totalPages: 1,
         },
+        sharedPagination: {
+          count: 0,
+          next: null,
+          previous: null,
+          currentPage: 1,
+          pageSize: 50,
+          totalPages: 1,
+        },
+        sharedByMePagination: {
+          count: 0,
+          next: null,
+          previous: null,
+          currentPage: 1,
+          pageSize: 50,
+          totalPages: 1,
+        },
+        trashPagination: {
+          count: 0,
+          next: null,
+          previous: null,
+          currentPage: 1,
+          pageSize: 50,
+          totalPages: 1,
+        },
+        starredPagination: {
+          count: 0,
+          next: null,
+          previous: null,
+          currentPage: 1,
+          pageSize: 50,
+          totalPages: 1,
+        },
+
+        selectedNodeIds: [],
+        trashNodes: [],
+        trashLoading: false,
+        starredNodes: [],
+        starredLoading: false,
+        userTags: [],
+        userQuota: null,
+        diskHealth: null,
+        activityLogs: [],
+        activityLoading: false,
+        aiLoading: false,
+        aiSearchResults: [],
+        aiSummary: null,
+        aiChatMessages: [],
+        aiDuplicates: [],
+        aiStatus: null,
+        aiAllFiles: [],
       })
     },
     clearPersistedState: () => {

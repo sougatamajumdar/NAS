@@ -47,15 +47,16 @@ export default function AppLayout() {
         <main
           className="
             flex-1
-            overflow-auto
-            p-3
-            sm:p-4
-            md:p-6
+            overflow-y-auto
+            overflow-x-hidden
+            p-4
+            sm:p-6
+            lg:p-8
           "
         >
-
-          <Outlet />
-
+          <div className="max-w-[1600px] mx-auto">
+            <Outlet />
+          </div>
         </main>
 
       </div>

@@ -14,6 +14,10 @@ import {
 } from "@/store/authStore"
 
 import {
+  useFileStore,
+} from "@/store/fileStore"
+
+import {
   Toaster,
 } from "@/components/ui/sonner"
 
@@ -43,6 +47,13 @@ document.documentElement.setAttribute(
 useAuthStore
   .getState()
   .checkAuth()
+
+if (typeof window !== "undefined") {
+  window.addEventListener("nas-session-expired", () => {
+    useFileStore.getState().resetStore()
+    useAuthStore.setState({ user: null, initialized: true, loading: false })
+  })
+}
 
 ReactDOM.createRoot(
   document.getElementById("root")

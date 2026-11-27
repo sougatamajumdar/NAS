@@ -1,4 +1,4 @@
-from models import Node
+from storage.models import Node
 
 def get_parent_folder(
     parent_id,

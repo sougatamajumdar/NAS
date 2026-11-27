@@ -22,3 +22,13 @@ export const formatBytes = (bytes = 0) => {
     (bytes / Math.pow(k, i)).toFixed(2)
   ) + " " + sizes[i]
 }
+
+export const formatDate = (value) => {
+  if (!value) return "-"
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return String(value)
+  return d.toLocaleString(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  })
+}

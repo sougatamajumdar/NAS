@@ -32,6 +32,11 @@ export default function UploadProgress() {
       (state) => state.cancelUpload
     )
 
+  const resolveUploadConflict =
+    useFileStore(
+      (state) => state.resolveUploadConflict
+    )
+
   if (!uploads.length) {
     return null
   }
@@ -91,11 +96,11 @@ export default function UploadProgress() {
           "
         >
 
-          <div className="flex justify-between">
+          <div className="flex justify-between items-start gap-3">
 
-            <div>
+            <div className="min-w-0 flex-1">
 
-              <h4 className="font-medium">
+              <h4 className="font-medium truncate" title={upload.name}>
                 {upload.name}
               </h4>
               <p
@@ -117,8 +122,35 @@ export default function UploadProgress() {
                   text-muted-foreground
                 "
               >
-                {upload.status}
+                {upload.status === "conflict" ? "Conflict: file already exists" : upload.status}
               </p>
+
+              {upload.error && (
+                <p className="text-[11px] text-amber-400 mt-1 break-words">
+                  {upload.error}
+                </p>
+              )}
+
+              {upload.status === "conflict" && (
+                <div className="flex flex-wrap gap-2 mt-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => resolveUploadConflict(upload.localId, "keep_both")}
+                    className="h-7 px-2.5 text-xs"
+                  >
+                    Keep Both
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => resolveUploadConflict(upload.localId, "overwrite")}
+                    className="h-7 px-2.5 text-xs"
+                  >
+                    Overwrite
+                  </Button>
+                </div>
+              )}
 
             </div>
 

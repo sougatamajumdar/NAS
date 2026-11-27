@@ -11,6 +11,25 @@ export const useAuthStore = create( persist ((set) => ({
 
   initialized: false,
 
+  systemConfig: {
+    system_name: "CloudNAS",
+    allow_public_shares: true,
+    max_upload_size_mb: 2048,
+    trash_retention_days: 30,
+  },
+
+  fetchSystemConfig: async () => {
+    try {
+      const response = await api.get("/system/public-config/")
+      if (response.data) {
+        set({ systemConfig: response.data })
+      }
+      return response.data
+    } catch {
+      return null
+    }
+  },
+
   fetchCSRF: async () => {
     try {
       await api.get("/auth/csrf/")

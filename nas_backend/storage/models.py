@@ -76,7 +76,7 @@ class UserStorageMapping(Document):
 
 
 # -------------------------------
-# Node Model
+# Node Model (Files & Folders)
 # -------------------------------
 class Node(Document):
 
@@ -108,8 +108,26 @@ class Node(Document):
     file_hash = StringField()
     
     thumbnail_path = StringField()
+
+    # Soft delete / Recycle Bin
+    is_trashed = BooleanField(default=False)
+    trashed_at = DateTimeField(null=True)
+
+    # Organization & Starred
+    is_starred = BooleanField(default=False)
+    tags = ListField(StringField(), default=list)
+    color = StringField(null=True)
+
+    # AI Metadata & Search
+    ocr_text = StringField(null=True)
+    ai_summary = StringField(null=True)
+    ai_tags = ListField(StringField(), default=list)
     
     created_at = DateTimeField(
+        default=datetime.datetime.utcnow
+    )
+
+    updated_at = DateTimeField(
         default=datetime.datetime.utcnow
     )
 
@@ -118,12 +136,15 @@ class Node(Document):
         "indexes": [
             "owner_id",
             "parent",
+            "is_trashed",
+            "is_starred",
+            "tags",
             ("owner_id", "parent"),
             ("owner_id", "name"),
+            ("owner_id", "is_trashed"),
             ("disk", "type"),
-
             {
-                "fields": ["$name"],
+                "fields": ["$name", "$ocr_text", "$ai_summary"],
                 "default_language": "english"
             }
         ]
@@ -173,6 +194,7 @@ class UploadSession(Document):
         default=datetime.datetime.utcnow
     )
     file_hash = StringField()
+
     meta = {
         "collection": "upload_sessions",
         "indexes": [
@@ -182,8 +204,9 @@ class UploadSession(Document):
         ]
     }
 
+
 # -------------------------------
-# Share Model
+# Internal User Share Model
 # -------------------------------
 class Share(Document):
     
@@ -197,7 +220,7 @@ class Share(Document):
 
     shared_with_id = IntField(required=True)
 
-    permission = StringField(default="VIEW")
+    permission = StringField(default="VIEW", choices=["VIEW", "CONTRIBUTOR", "ADMIN"])
 
     created_at = DateTimeField(
         default=datetime.datetime.utcnow
@@ -221,7 +244,116 @@ class Share(Document):
 
 
 # -------------------------------
-# Backup Model
+# Public Share Link Model
+# -------------------------------
+class PublicShare(Document):
+
+    node = ReferenceField(
+        Node,
+        required=True,
+        reverse_delete_rule=CASCADE
+    )
+
+    share_token = StringField(
+        required=True,
+        unique=True
+    )
+
+    password_hash = StringField(null=True)
+
+    expires_at = DateTimeField(null=True)
+
+    max_downloads = IntField(null=True)
+
+    download_count = IntField(default=0)
+
+    created_by = IntField(required=True)
+
+    is_active = BooleanField(default=True)
+
+    allow_download = BooleanField(default=True)
+
+    created_at = DateTimeField(
+        default=datetime.datetime.utcnow
+    )
+
+    meta = {
+        "collection": "public_shares",
+        "indexes": [
+            "share_token",
+            "created_by",
+            "is_active",
+            "expires_at"
+        ]
+    }
+
+
+# -------------------------------
+# User Storage Quota Model
+# -------------------------------
+class UserQuota(Document):
+
+    user_id = IntField(
+        required=True,
+        unique=True
+    )
+
+    max_bytes = LongField(
+        default=53687091200  # Default 50 GB
+    )
+
+    used_bytes = LongField(default=0)
+
+    updated_at = DateTimeField(
+        default=datetime.datetime.utcnow
+    )
+
+    meta = {
+        "collection": "user_quotas",
+        "indexes": [
+            "user_id"
+        ]
+    }
+
+
+# -------------------------------
+# Activity / Audit Log Model
+# -------------------------------
+class ActivityLog(Document):
+
+    user_id = IntField(null=True)
+
+    username = StringField(null=True)
+
+    action = StringField(
+        required=True
+    )  # e.g., UPLOAD, DELETE, TRASH, RESTORE, SHARE, DOWNLOAD, RENAME, MOVE, AI_ANALYZE
+
+    target_id = StringField(null=True)
+
+    target_name = StringField(null=True)
+
+    details = DictField(default=dict)
+
+    ip_address = StringField(null=True)
+
+    created_at = DateTimeField(
+        default=datetime.datetime.utcnow
+    )
+
+    meta = {
+        "collection": "activity_logs",
+        "indexes": [
+            "user_id",
+            "action",
+            "created_at",
+            ("user_id", "created_at")
+        ]
+    }
+
+
+# -------------------------------
+# Backup Record Model
 # -------------------------------
 class BackupRecord(Document):
 
