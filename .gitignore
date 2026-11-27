@@ -6,12 +6,16 @@ __pycache__/
 *.sqlite3
 db.sqlite3
 .env
+.env.*
+!.env.example
 venv/
 env/
 media/
 staticfiles/
 backups/
-.gitignore
+nas_storage/
+nas_settings.json
+logs/
 
 # =========================
 # Django Logs
