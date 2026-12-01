@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   Trash2,
   FolderSync,
+  Database,
 } from "lucide-react"
 import { Card } from "@/components/ui/card"
 import { useAdminStore } from "@/store/adminStore"
@@ -27,6 +28,7 @@ import BackupTable from "@/components/admin/BackupTable"
 import StorageBar from "@/components/admin/StorageBar"
 import AdminSettingsPanel from "@/components/admin/AdminSettingsPanel"
 import AdminUserMappingsPanel from "@/components/admin/AdminUserMappingsPanel"
+import AdminUserDatabasePanel from "@/components/admin/AdminUserDatabasePanel"
 import { formatBytes } from "@/utils/formatters"
 import { toast } from "sonner"
 
@@ -34,6 +36,7 @@ const TABS = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
   { id: "storage", label: "Storage & Disks", icon: HardDrive },
   { id: "mappings", label: "User Maps & Sync", icon: FolderSync },
+  { id: "user-db", label: "User Data & DB", icon: Database },
   { id: "users", label: "Users & Quotas", icon: Users },
   { id: "backups", label: "Backups", icon: Archive },
   { id: "settings", label: "Settings & AI Engine", icon: Settings2 },
@@ -43,9 +46,11 @@ export default function AdminDashboard() {
   const [searchParams, setSearchParams] = useSearchParams()
   const rawTab = searchParams.get("tab") || "overview"
   const activeTab = TABS.some((t) => t.id === rawTab) ? rawTab : "overview"
+  const inspectedUserId = searchParams.get("userId")
 
-  const setTab = (tabId) => {
-    setSearchParams(tabId === "overview" ? {} : { tab: tabId })
+  const setTab = (tabId, extra = {}) => {
+    const next = tabId === "overview" ? {} : { tab: tabId, ...extra }
+    setSearchParams(next)
   }
 
   const currentUser = useAuthStore((state) => state.user)
@@ -549,7 +554,12 @@ export default function AdminDashboard() {
         </div>
       )}
 
-      {/* TAB 3: USERS & QUOTAS */}
+      {/* TAB 3: USER DATA & DATABASE INSPECTOR */}
+      {activeTab === "user-db" && (
+        <AdminUserDatabasePanel initialUserId={inspectedUserId} />
+      )}
+
+      {/* TAB 4: USERS & QUOTAS */}
       {activeTab === "users" && (
         <div className="grid grid-cols-1 2xl:grid-cols-[1.5fr_380px] gap-6 items-start">
           <div className="min-w-0">
@@ -568,6 +578,7 @@ export default function AdminDashboard() {
               onToggleActive={(user) => updateUser(user.id, { is_active: !user.is_active })}
               userQuotas={userQuotas}
               onUpdateQuota={updateUserQuota}
+              onInspectDatabase={(user) => setTab("user-db", { userId: String(user.id) })}
               currentUserId={currentUser?.id}
             />
           </div>

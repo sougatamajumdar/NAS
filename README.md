@@ -26,8 +26,9 @@ A full-stack, cross-platform self-hosted Network Attached Storage (NAS) and priv
 ### Tabbed Admin Control Center
 - **Overview**: KPI counters, storage pool utilization bars, active AI runtime status, and host platform info.
 - **Storage & Disks**: Enable/disable pools, inspect drive health, scan mounted volumes, or attach custom directories (`Linux` / `Windows` / `macOS`).
-- **Users & Quotas**: User creation, role toggles (`is_staff`), active status controls, and inline GB quota adjustments.
-- **User Maps & Sync**: Inspect per-user mapped HDD folders (`user_<id>/storage_<n>`), browse physical disk folders vs database records, assign/map external HDD paths to users, sync unindexed HDD files/folders into user databases, and rename, delete, or reassign ownership.
+- **User Maps & Sync**: Inspect per-user mapped HDD folders (`user_<id>/storage_<n>`), check folder/subfolder file presence & untracked counts, sync individual or full folders into user databases, assign/map external HDD paths, and clean orphans.
+- **User Data & DB**: Select any user to inspect their full NAS database in hierarchical Folder Tree or searchable All DB Records views, inspect metadata/AI tags/OCR excerpts, download user files, restore/trash/delete records, and transfer ownership.
+- **Users & Quotas**: User creation, role toggles (`is_staff`), active status controls, inline GB quota adjustments, and one-click View Data jump.
 - **Backups & Maintenance**: Generate, download, or delete user/disk ZIP snapshots and run 1-click stale upload chunk or expired trash cleanup.
 - **Settings & AI Engine**: Configure system branding (`system_name`), storage/upload/share policies, test Ollama latency, and pull small models directly from the UI.
 
@@ -155,7 +156,7 @@ npm run dev
 | **Recycle Bin** | `GET /api/trash/`, `DELETE /api/trash/`, `POST /api/trash/<id>/restore/`, `DELETE /api/trash/<id>/delete/` |
 | **Sharing** | `POST /api/share/`, `GET /api/shared/`, `GET /api/share/my/`, `POST /api/public/shares/`, `GET /api/public/shares/`, `DELETE /api/public/shares/<id>/revoke/`, `POST /api/public/share/<token>/access/`, `GET/POST /api/public/share/<token>/preview/`, `POST /api/public/share/<token>/download/` |
 | **AI Suite** | `GET /api/ai/status/`, `POST /api/ai/search/`, `POST /api/ai/summarize/`, `POST /api/ai/summarize/stream/`, `POST /api/ai/chat/`, `POST /api/ai/chat/stream/`, `GET /api/ai/duplicates/`, `POST /api/ai/ocr/`, `POST /api/ai/auto-tag/` |
-| **Admin & Maintenance** | `GET /api/admin/dashboard/stats/`, `GET/POST /api/admin/users/`, `GET/POST/DELETE /api/admin/disks/`, `GET /api/admin/disks/scan/`, `GET /api/admin/disks/browse/`, `GET /api/admin/storage-mappings/`, `GET /api/admin/storage-mappings/<id>/`, `GET /api/admin/storage-mappings/<id>/browse/`, `POST /api/admin/storage-mappings/<id>/sync/`, `POST /api/admin/storage-mappings/assign/`, `POST /api/admin/storage-mappings/<id>/manipulate/`, `GET/PATCH /api/admin/quotas/`, `GET/POST /api/admin/backups/`, `GET /api/admin/backups/<id>/download/`, `DELETE /api/admin/backups/<id>/`, `POST /api/admin/maintenance/`, `GET/PATCH /api/admin/settings/`, `GET /api/admin/ai/ollama/status/`, `POST /api/admin/ai/ollama/pull/`, `POST /api/admin/ai/ollama/test/` |
+| **Admin & Maintenance** | `GET /api/admin/dashboard/stats/`, `GET/POST /api/admin/users/`, `GET /api/admin/user-database/<user_id>/`, `GET /api/admin/user-database/<user_id>/download/<node_id>/`, `GET/POST/DELETE /api/admin/disks/`, `GET /api/admin/disks/scan/`, `GET /api/admin/disks/browse/`, `GET /api/admin/storage-mappings/`, `GET /api/admin/storage-mappings/<id>/`, `GET /api/admin/storage-mappings/<id>/browse/`, `POST /api/admin/storage-mappings/<id>/sync/`, `POST /api/admin/storage-mappings/assign-path/`, `GET/POST /api/admin/storage-mappings/manipulate/`, `GET/PATCH /api/admin/quotas/`, `GET/POST /api/admin/backups/`, `GET /api/admin/backups/<id>/download/`, `DELETE /api/admin/backups/<id>/`, `POST /api/admin/maintenance/`, `GET/PATCH /api/admin/settings/`, `GET /api/admin/ai/ollama/status/`, `POST /api/admin/ai/ollama/pull/`, `POST /api/admin/ai/ollama/test/` |
 
 ---
 

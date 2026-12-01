@@ -69,6 +69,8 @@ export const useAdminStore = create((set, get) => ({
   manipulatingLoading: false,
   userDbNodes: [],
   userDbNodesLoading: false,
+  userDatabaseData: null,
+  userDatabaseLoading: false,
 
   fetchAdminData: async () => {
     set({ loading: true })
@@ -593,10 +595,22 @@ export const useAdminStore = create((set, get) => ({
       const res = await api.post(`/admin/storage-mappings/${mappingId}/sync/`, options)
       const payload = res.data?.data || res.data || {}
       const sync = payload.sync || {}
-      toast.success(
-        `Synced: ${sync.files_indexed ?? 0} files added, ${sync.folders_created ?? 0} folders created` +
-          (sync.orphans_removed ? `, ${sync.orphans_removed} orphans cleaned` : "")
-      )
+      if (sync.is_empty_on_disk) {
+        toast.info("Selected folder on HDD is empty (0 files, 0 folders found)")
+      } else {
+        const parts = []
+        if ((sync.files_indexed ?? 0) > 0) parts.push(`${sync.files_indexed} added`)
+        if ((sync.files_updated ?? 0) > 0) parts.push(`${sync.files_updated} updated/re-tagged`)
+        if ((sync.files_restored ?? 0) > 0) parts.push(`${sync.files_restored} restored`)
+        if ((sync.folders_created ?? 0) > 0) parts.push(`${sync.folders_created} folders created`)
+        if ((sync.folders_linked ?? 0) > 0) parts.push(`${sync.folders_linked} folders linked`)
+        if ((sync.skipped_existing ?? 0) > 0) parts.push(`${sync.skipped_existing} already in DB`)
+        if ((sync.trashed_skipped ?? 0) > 0) parts.push(`${sync.trashed_skipped} in Trash`)
+        if ((sync.orphans_removed ?? 0) > 0) parts.push(`${sync.orphans_removed} orphans cleaned`)
+        toast.success(
+          `Scanned ${sync.total_scanned_files ?? 0} files: ${parts.join(", ") || "up to date"}`
+        )
+      }
       await Promise.all([get().fetchUserMappings(), get().fetchAdminData(), get().fetchQuotas()])
       return { success: true, data: payload }
     } catch (error) {
@@ -621,6 +635,48 @@ export const useAdminStore = create((set, get) => ({
       return { success: false }
     } finally {
       set({ assigningPathLoading: false })
+    }
+  },
+
+  fetchUserDatabase: async (userId, params = {}) => {
+    if (!userId) return null
+    set({ userDatabaseLoading: true })
+    try {
+      const sp = new URLSearchParams()
+      if (params.view_mode) sp.set("view_mode", params.view_mode)
+      if (params.parent_id) sp.set("parent_id", params.parent_id)
+      if (params.filter) sp.set("filter", params.filter)
+      if (params.q) sp.set("q", params.q)
+      if (params.page) sp.set("page", String(params.page))
+      if (params.page_size) sp.set("page_size", String(params.page_size))
+      const qs = sp.toString() ? `?${sp.toString()}` : ""
+      const res = await api.get(`/admin/user-database/${userId}/${qs}`)
+      const payload = res.data?.data || res.data || null
+      set({ userDatabaseData: payload, userDatabaseLoading: false })
+      return payload
+    } catch (error) {
+      set({ userDatabaseLoading: false })
+      toast.error(error?.response?.data?.error || "Failed to load user database")
+      return null
+    }
+  },
+
+  downloadAdminUserFile: async (userId, node) => {
+    try {
+      const response = await api.get(`/admin/user-database/${userId}/download/${node.id}/`, {
+        responseType: "blob",
+      })
+      const blobUrl = URL.createObjectURL(response.data)
+      const link = document.createElement("a")
+      link.href = blobUrl
+      link.download = node.name || "download"
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(blobUrl)
+      toast.success(`Downloaded '${node.name}'`)
+    } catch (error) {
+      toast.error(error?.response?.data?.error || "Failed to download user file")
     }
   },
 

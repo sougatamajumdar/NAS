@@ -1029,8 +1029,113 @@ class AdminUserStorageMappingTests(TestCase):
                 summary_after = scan_mapping_summary(mapping)
                 self.assertEqual(summary_after["db_file_count"], 1)
                 self.assertEqual(summary_after["untracked_count"], 0)
-                listing_after = inspect_directory_against_db(user_dir, subpath="Movies/2026", owner_map={self.user.id: "mapuser"})
+                self.assertTrue(summary_after["contains_files"])
+                listing_after = inspect_directory_against_db(
+                    user_dir,
+                    subpath="Movies/2026",
+                    owner_map={self.user.id: "mapuser"},
+                    target_user_id=self.user.id,
+                )
                 self.assertEqual(listing_after["entries"][0]["status"], "synced")
+
+                # Drop a new file + empty nested folder inside already-synced 'Movies' folder
+                extra_file = os.path.join(sub_dir, "trailer2.txt")
+                with open(extra_file, "w") as f:
+                    f.write("second trailer on hdd")
+                empty_sub = os.path.join(user_dir, "Movies", "Extras")
+                os.makedirs(empty_sub, exist_ok=True)
+
+                # Directory inspector on root shows 'Movies' contains untracked files inside
+                root_listing = inspect_directory_against_db(
+                    user_dir,
+                    subpath="",
+                    owner_map={self.user.id: "mapuser"},
+                    target_user_id=self.user.id,
+                )
+                movies_entry = root_listing["entries"][0]
+                self.assertTrue(movies_entry["contains_files"])
+                self.assertEqual(movies_entry["child_file_count"], 2)
+                self.assertEqual(movies_entry["child_synced_count"], 1)
+                self.assertEqual(movies_entry["child_untracked_count"], 1)
+
+                # Individual folder re-sync on 'Movies' indexes the new file + empty subfolder
+                indiv_sync = sync_mapping_to_user_db(
+                    mapping,
+                    relative_paths=["Movies"],
+                    auto_tag=False,
+                    force_resync=True,
+                )
+                self.assertEqual(indiv_sync["files_indexed"], 1)
+                self.assertEqual(indiv_sync["folders_created"], 1)  # Extras empty folder
+                self.assertEqual(indiv_sync["files_updated"], 1)    # trailer1 refreshed via force_resync
+                self.assertEqual(indiv_sync["total_scanned_files"], 2)
+
+    def test_admin_user_database_overview_and_permissions(self):
+        from storage.services import get_admin_user_database_overview
+
+        # Non-admin must be denied
+        self.client.force_login(self.user)
+        resp_denied = self.client.get(f"/api/admin/user-database/{self.user.id}/")
+        self.assertEqual(resp_denied.status_code, 403)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            file_path = os.path.join(tmp_dir, "notes.txt")
+            with open(file_path, "w") as f:
+                f.write("admin inspected text")
+
+            disk = StorageDisk(id=ObjectId(), name="MainHDD", mount_path=tmp_dir, total_space=100000, is_active=True)
+            folder = Node(id=ObjectId(), name="Work", type="FOLDER", owner_id=self.user.id, disk=disk, parent=None)
+            active_file = Node(
+                id=ObjectId(),
+                name="notes.txt",
+                type="FILE",
+                owner_id=self.user.id,
+                parent=folder,
+                disk=disk,
+                file_path=file_path,
+                size=20,
+                is_starred=True,
+            )
+            trashed_file = Node(
+                id=ObjectId(),
+                name="old.txt",
+                type="FILE",
+                owner_id=self.user.id,
+                parent=None,
+                disk=disk,
+                file_path=os.path.join(tmp_dir, "missing_old.txt"),
+                size=10,
+                is_trashed=True,
+            )
+            saved_nodes = [folder, active_file, trashed_file]
+            node_mgr = MagicMock()
+            node_mgr.filter.side_effect = lambda **kw: _MockQuerySet(saved_nodes, kw)
+
+            with patch.object(Node, "objects", node_mgr):
+                tree_data = get_admin_user_database_overview(self.user.id, view_mode="tree", parent_id=str(folder.id))
+                self.assertEqual(tree_data["stats"]["active_files"], 1)
+                self.assertEqual(tree_data["stats"]["active_folders"], 1)
+                self.assertEqual(tree_data["stats"]["trashed_files"], 1)
+                self.assertEqual(tree_data["stats"]["starred_count"], 1)
+                self.assertEqual(tree_data["stats"]["orphaned_files"], 1)
+                self.assertEqual(len(tree_data["nodes"]), 1)
+                self.assertEqual(tree_data["nodes"][0]["folder_path"], "/Work")
+                self.assertEqual(tree_data["breadcrumbs"][0]["name"], "Work")
+
+                trash_view = get_admin_user_database_overview(self.user.id, view_mode="all", filter_by="trash")
+                self.assertEqual(len(trash_view["nodes"]), 1)
+                self.assertEqual(trash_view["nodes"][0]["name"], "old.txt")
+
+            # Admin API endpoint access works
+            self.client.force_login(self.admin)
+            with patch.object(Node, "objects", node_mgr), \
+                 patch.object(UserStorageMapping, "objects", MagicMock(filter=lambda **kw: [])), \
+                 patch("storage.views.get_user_quota_info", return_value={"used_bytes": 20, "max_bytes": 1000}):
+                resp_ok = self.client.get(f"/api/admin/user-database/{self.user.id}/?view_mode=all")
+                self.assertEqual(resp_ok.status_code, 200)
+                payload = resp_ok.json().get("data", resp_ok.json())
+                self.assertEqual(payload["user"]["username"], "mapuser")
+                self.assertEqual(payload["stats"]["active_files"], 1)
 
     def test_assign_path_and_manipulate_safety_guards(self):
         from storage.services import assign_hdd_path_to_user, manipulate_mapping_data

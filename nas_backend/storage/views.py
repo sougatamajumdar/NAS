@@ -97,6 +97,7 @@ from .services import (
     empty_user_trash,
     ensure_default_storage_disk,
     ensure_user_mapping_for_disk,
+    get_admin_user_database_overview,
     get_admin_user_storage_map,
     get_available_disk,
     get_disk_health_info,
@@ -2640,7 +2641,11 @@ class AdminMappingBrowseView(BaseAPIView):
 
         subpath = request.query_params.get("subpath", "")
         try:
-            listing = inspect_directory_against_db(mapping.storage_path, subpath=subpath)
+            listing = inspect_directory_against_db(
+                mapping.storage_path,
+                subpath=subpath,
+                target_user_id=mapping.user_id,
+            )
         except ValueError as e:
             return self.error(str(e), 400)
 
@@ -2703,6 +2708,8 @@ class AdminMappingSyncView(BaseAPIView):
         target_parent_id = request.data.get("target_parent_id") or None
         prune_orphans = bool(request.data.get("prune_orphans", False))
         auto_tag = bool(request.data.get("auto_tag", True))
+        force_resync = bool(request.data.get("force_resync", False))
+        restore_trashed = bool(request.data.get("restore_trashed", False))
 
         try:
             User.objects.get(id=int(target_user_id))
@@ -2717,6 +2724,8 @@ class AdminMappingSyncView(BaseAPIView):
                 target_parent_id=target_parent_id,
                 prune_orphans=prune_orphans,
                 auto_tag=auto_tag,
+                force_resync=force_resync,
+                restore_trashed=restore_trashed,
             )
             log_activity(
                 request.user.id,
@@ -2845,3 +2854,84 @@ class AdminMappingManipulateView(BaseAPIView):
             return self.error(str(e), 400)
         except Exception as e:
             return self.error(f"Operation failed: {str(e)}", 500)
+
+
+class AdminUserDatabaseView(BaseAPIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, user_id):
+        try:
+            target_user = User.objects.get(id=int(user_id))
+        except Exception:
+            return self.error("User not found", 404)
+
+        view_mode = (request.query_params.get("view_mode") or "tree").strip()
+        parent_id = request.query_params.get("parent_id") or None
+        filter_by = (request.query_params.get("filter") or "all").strip()
+        q = request.query_params.get("q") or ""
+        page = request.query_params.get("page") or 1
+        page_size = request.query_params.get("page_size") or 100
+
+        try:
+            overview = get_admin_user_database_overview(
+                user_id=target_user.id,
+                view_mode=view_mode,
+                parent_id=parent_id,
+                filter_by=filter_by,
+                search_query=q,
+                page=page,
+                page_size=page_size,
+            )
+            quota = get_user_quota_info(target_user.id)
+            mappings = []
+            for m in UserStorageMapping.objects.filter(user_id=target_user.id):
+                mappings.append({
+                    "mapping_id": str(m.id),
+                    "disk_id": str(m.disk.id) if m.disk else None,
+                    "disk_name": m.disk.name if m.disk else "Unknown Disk",
+                    "storage_path": m.storage_path,
+                    "is_primary": bool(m.is_primary),
+                    "path_exists": bool(m.storage_path and os.path.exists(m.storage_path)),
+                })
+
+            return self.success({
+                "user": {
+                    "id": target_user.id,
+                    "username": target_user.username,
+                    "email": target_user.email,
+                    "is_staff": bool(target_user.is_staff),
+                    "is_active": bool(target_user.is_active),
+                    "date_joined": target_user.date_joined,
+                },
+                "quota": quota,
+                "mappings": mappings,
+                **overview,
+            })
+        except Exception as e:
+            return self.error(f"Failed to load user database: {str(e)}", 500)
+
+
+class AdminUserDatabaseFileView(BaseAPIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, user_id, node_id):
+        node = Node.objects.filter(id=node_id, owner_id=int(user_id), type="FILE").first()
+        if not node:
+            return self.error("File record not found for user", 404)
+
+        if not node.file_path or not os.path.exists(node.file_path):
+            return self.error("File missing on physical disk", 404)
+
+        inline = str(request.query_params.get("inline", "")).lower() in ("1", "true", "yes")
+        mime = get_mime_type(node.name) or "application/octet-stream"
+        log_activity(
+            request.user.id,
+            request.user.username,
+            "ADMIN_VIEW_USER_FILE",
+            node.id,
+            node.name,
+            {"target_user_id": int(user_id), "inline": inline},
+        )
+        if inline:
+            return FileResponse(open(node.file_path, "rb"), content_type=mime)
+        return FileResponse(open(node.file_path, "rb"), as_attachment=True, filename=node.name)

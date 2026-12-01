@@ -10,6 +10,7 @@ import {
   UserCheck,
   UserX,
   Loader2,
+  Database,
 } from "lucide-react"
 import { Card } from "@/components/ui/card"
 import Pagination from "../common/Pagination.jsx"
@@ -27,6 +28,7 @@ export default function UsersTable({
   onToggleActive,
   userQuotas = {},
   onUpdateQuota,
+  onInspectDatabase,
   currentUserId,
 }) {
   const [search, setSearch] = useState("")
@@ -202,6 +204,17 @@ export default function UsersTable({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-white/5">
+                  {onInspectDatabase && (
+                    <button
+                      type="button"
+                      onClick={() => onInspectDatabase(user)}
+                      className="px-3 py-1.5 rounded-xl text-xs bg-primary/15 text-primary border border-primary/25 hover:bg-primary/25 transition inline-flex items-center justify-center gap-1.5"
+                    >
+                      <Database size={12} />
+                      View Data
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     disabled={isSelf || busyUserId === user.id}
@@ -379,6 +392,18 @@ export default function UsersTable({
 
                   <td className="py-3.5">
                     <div className="flex justify-end gap-2">
+                      {onInspectDatabase && (
+                        <button
+                          type="button"
+                          onClick={() => onInspectDatabase(user)}
+                          className="px-3 py-1.5 rounded-xl text-xs bg-primary/15 text-primary border border-primary/25 hover:bg-primary/25 transition inline-flex items-center gap-1.5"
+                          title="Inspect user database, files & folders"
+                        >
+                          <Database size={12} />
+                          View Data
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         disabled={isSelf || busyUserId === user.id}

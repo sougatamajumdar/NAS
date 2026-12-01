@@ -665,6 +665,52 @@ def _is_path_within(candidate_path, parent_path):
         return False
 
 
+def _norm_path(path):
+    if not path:
+        return ""
+    try:
+        return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+    except Exception:
+        return os.path.normcase(os.path.abspath(path))
+
+
+def _walk_directory(root_dir):
+    """
+    Safely walk a directory tree (following non-cyclic symlinks), skipping ignored entries.
+    Returns (dirs_list, files_list) as absolute paths.
+    """
+    dirs_list = []
+    files_list = []
+    if not root_dir or not os.path.exists(root_dir) or not os.path.isdir(root_dir):
+        return dirs_list, files_list
+
+    visited_real = set()
+    for cur_dir, subdirs, filenames in os.walk(root_dir, followlinks=True):
+        real_cur = _norm_path(cur_dir)
+        if real_cur in visited_real:
+            subdirs[:] = []
+            continue
+        visited_real.add(real_cur)
+
+        kept_subdirs = []
+        for d in sorted(subdirs, key=str.lower):
+            if _is_ignored_entry(d):
+                continue
+            d_abs = os.path.abspath(os.path.join(cur_dir, d))
+            if _norm_path(d_abs) in visited_real:
+                continue
+            kept_subdirs.append(d)
+            dirs_list.append(d_abs)
+        subdirs[:] = kept_subdirs
+
+        for fname in sorted(filenames, key=str.lower):
+            if _is_ignored_entry(fname):
+                continue
+            files_list.append(os.path.abspath(os.path.join(cur_dir, fname)))
+
+    return dirs_list, files_list
+
+
 def _is_path_allowed_in_nas(candidate_path, allowed_extra_roots=None):
     """Ensure physical path manipulation stays inside configured StorageDisks or UserStorageMappings."""
     roots = []
@@ -734,40 +780,47 @@ def ensure_user_mapping_for_disk(user_id, disk, custom_path=None, is_primary=Fal
 
 
 def scan_mapping_summary(mapping):
-    """Compare files physically in mapping.storage_path against MongoDB Node records."""
+    """Compare physical files & folders in mapping.storage_path against MongoDB Node records."""
     storage_path = os.path.abspath(mapping.storage_path) if mapping.storage_path else ""
     disk = mapping.disk
     path_exists = bool(storage_path and os.path.exists(storage_path) and os.path.isdir(storage_path))
     writable = bool(path_exists and os.access(storage_path, os.W_OK))
 
     disk_files = {}
+    disk_dirs = set()
     if path_exists:
-        for root_dir, dirs, files in os.walk(storage_path):
-            dirs[:] = [d for d in dirs if not _is_ignored_entry(d)]
-            for fname in files:
-                if _is_ignored_entry(fname):
-                    continue
-                abs_p = os.path.abspath(os.path.join(root_dir, fname))
-                try:
-                    disk_files[abs_p] = os.path.getsize(abs_p)
-                except OSError:
-                    continue
+        walk_dirs, walk_files = _walk_directory(storage_path)
+        for d_abs in walk_dirs:
+            disk_dirs.add(_norm_path(d_abs))
+        for abs_p in walk_files:
+            try:
+                disk_files[_norm_path(abs_p)] = os.path.getsize(abs_p)
+            except OSError:
+                continue
 
-    all_nodes = []
     try:
-        all_nodes = list(Node.objects.filter(owner_id=mapping.user_id, type="FILE"))
+        all_user_nodes = list(Node.objects.filter(owner_id=mapping.user_id))
     except Exception:
-        all_nodes = []
+        all_user_nodes = []
 
-    tracked_paths_in_mapping = set()
+    tracked_active_file_norms = set()
+    tracked_trashed_file_norms = set()
+    tracked_folder_norms = set()
     active_db_file_count = 0
     active_db_total_bytes = 0
     orphaned_nodes = []
 
-    for node in all_nodes:
-        if not node.file_path:
+    for node in all_user_nodes:
+        if node.type == "FOLDER":
+            if node.file_path and not node.is_trashed:
+                tracked_folder_norms.add(_norm_path(node.file_path))
             continue
+
+        if node.type != "FILE" or not node.file_path:
+            continue
+
         abs_node_path = os.path.abspath(node.file_path)
+        norm_node_path = _norm_path(node.file_path)
         belongs_here = (disk and node.disk and str(node.disk.id) == str(disk.id)) or (
             storage_path and _is_path_within(abs_node_path, storage_path)
         )
@@ -775,7 +828,10 @@ def scan_mapping_summary(mapping):
             continue
 
         if _is_path_within(abs_node_path, storage_path):
-            tracked_paths_in_mapping.add(abs_node_path)
+            if node.is_trashed:
+                tracked_trashed_file_norms.add(norm_node_path)
+            else:
+                tracked_active_file_norms.add(norm_node_path)
 
         if not node.is_trashed:
             active_db_file_count += 1
@@ -792,10 +848,17 @@ def scan_mapping_summary(mapping):
 
     untracked_bytes = 0
     untracked_count = 0
-    for fpath, fsize in disk_files.items():
-        if fpath not in tracked_paths_in_mapping:
-            untracked_count += 1
-            untracked_bytes += fsize
+    trashed_on_disk_count = 0
+    for f_norm, fsize in disk_files.items():
+        if f_norm in tracked_active_file_norms:
+            continue
+        if f_norm in tracked_trashed_file_norms:
+            trashed_on_disk_count += 1
+            continue
+        untracked_count += 1
+        untracked_bytes += fsize
+
+    untracked_folder_count = sum(1 for d_norm in disk_dirs if d_norm not in tracked_folder_norms)
 
     return {
         "mapping_id": str(mapping.id),
@@ -809,11 +872,16 @@ def scan_mapping_summary(mapping):
         "is_primary": bool(mapping.is_primary),
         "path_exists": path_exists,
         "writable": writable,
+        "contains_files": len(disk_files) > 0,
         "disk_file_count": len(disk_files),
+        "disk_folder_count": len(disk_dirs),
         "disk_total_bytes": sum(disk_files.values()),
         "db_file_count": active_db_file_count,
         "db_total_bytes": active_db_total_bytes,
         "untracked_count": untracked_count,
+        "untracked_folder_count": untracked_folder_count,
+        "trashed_on_disk_count": trashed_on_disk_count,
+        "has_untracked": untracked_count > 0 or untracked_folder_count > 0,
         "untracked_bytes": untracked_bytes,
         "missing_on_disk_count": len(orphaned_nodes),
         "orphaned_nodes": orphaned_nodes[:50],
@@ -860,7 +928,10 @@ def get_admin_user_storage_map(user_id=None, users_queryset=None):
             "quota": quota,
             "total_db_files": total_db_files,
             "total_db_folders": total_db_folders,
+            "total_disk_files": sum(m["disk_file_count"] for m in mapping_summaries),
+            "total_disk_folders": sum(m["disk_folder_count"] for m in mapping_summaries),
             "total_untracked_count": sum(m["untracked_count"] for m in mapping_summaries),
+            "total_untracked_folders": sum(m["untracked_folder_count"] for m in mapping_summaries),
             "total_untracked_bytes": sum(m["untracked_bytes"] for m in mapping_summaries),
             "total_missing_count": sum(m["missing_on_disk_count"] for m in mapping_summaries),
             "mappings": mapping_summaries,
@@ -869,9 +940,10 @@ def get_admin_user_storage_map(user_id=None, users_queryset=None):
     return results
 
 
-def inspect_directory_against_db(root_path, subpath="", owner_map=None):
+def inspect_directory_against_db(root_path, subpath="", owner_map=None, target_user_id=None):
     """
-    List physical contents of a directory and annotate each entry with MongoDB tracking state.
+    List physical contents of a directory and annotate each entry (and subfolder tree)
+    with MongoDB tracking state.
     """
     if not root_path or not os.path.exists(root_path):
         raise ValueError("Directory does not exist on disk")
@@ -887,47 +959,140 @@ def inspect_directory_against_db(root_path, subpath="", owner_map=None):
         from django.contrib.auth import get_user_model
         owner_map = {u.id: u.username for u in get_user_model().objects.all()}
 
-    # Index Node records by file_path & folders under target_dir
     tracked_nodes_by_path = {}
+    active_file_norms = set()
+    trashed_file_norms = set()
+    active_folder_norms = set()
+
     try:
-        for n in Node.objects.all():
-            if n.file_path:
-                tracked_nodes_by_path[os.path.abspath(n.file_path)] = n
+        all_nodes = list(Node.objects.all())
+        # Prefer target_user_id records if multiple mappings share a folder
+        for n in all_nodes:
+            if not n.file_path:
+                continue
+            norm_p = _norm_path(n.file_path)
+            existing = tracked_nodes_by_path.get(norm_p)
+            if not existing or (target_user_id is not None and n.owner_id == int(target_user_id)):
+                tracked_nodes_by_path[norm_p] = n
+
+            if target_user_id is not None and n.owner_id != int(target_user_id):
+                continue
+            if n.type == "FILE":
+                if n.is_trashed:
+                    trashed_file_norms.add(norm_p)
+                else:
+                    active_file_norms.add(norm_p)
+            elif n.type == "FOLDER" and not n.is_trashed:
+                active_folder_norms.add(norm_p)
     except Exception:
         pass
 
     entries = []
     try:
-        raw_names = sorted(os.listdir(target_dir), key=lambda x: (not os.path.isdir(os.path.join(target_dir, x)), x.lower()))
+        raw_names = sorted(
+            os.listdir(target_dir),
+            key=lambda x: (not os.path.isdir(os.path.join(target_dir, x)), x.lower()),
+        )
     except OSError as e:
         raise ValueError(f"Cannot read directory: {e}")
+
+    dir_total_files = 0
+    dir_total_folders = 0
+    dir_untracked_files = 0
+    dir_synced_files = 0
+    dir_trashed_files = 0
 
     for name in raw_names:
         if _is_ignored_entry(name):
             continue
         full_path = os.path.abspath(os.path.join(target_dir, name))
+        norm_path = _norm_path(full_path)
         rel_path = os.path.relpath(full_path, os.path.abspath(root_path)).replace("\\", "/")
         is_dir = os.path.isdir(full_path)
-        stat_info = None
         try:
             stat_info = os.stat(full_path)
         except OSError:
             continue
 
-        matched_node = tracked_nodes_by_path.get(full_path)
+        matched_node = tracked_nodes_by_path.get(norm_path)
+        if matched_node and target_user_id is not None and matched_node.owner_id != int(target_user_id):
+            node_status = "other_owner"
+        elif matched_node and matched_node.is_trashed:
+            node_status = "trashed"
+        elif matched_node:
+            node_status = "synced"
+        else:
+            node_status = "untracked"
+
+        child_stats = {}
+        if is_dir:
+            dir_total_folders += 1
+            c_dirs, c_files = _walk_directory(full_path)
+            c_bytes = 0
+            c_synced = 0
+            c_trashed = 0
+            c_untracked = 0
+            for cf in c_files:
+                cf_norm = _norm_path(cf)
+                try:
+                    c_bytes += os.path.getsize(cf)
+                except OSError:
+                    pass
+                if cf_norm in active_file_norms:
+                    c_synced += 1
+                elif cf_norm in trashed_file_norms:
+                    c_trashed += 1
+                else:
+                    c_untracked += 1
+
+            c_untracked_folders = sum(1 for cd in c_dirs if _norm_path(cd) not in active_folder_norms)
+            if node_status == "untracked":
+                c_untracked_folders += 1
+
+            dir_total_files += len(c_files)
+            dir_synced_files += c_synced
+            dir_trashed_files += c_trashed
+            dir_untracked_files += c_untracked
+
+            child_stats = {
+                "contains_files": len(c_files) > 0,
+                "child_file_count": len(c_files),
+                "child_folder_count": len(c_dirs),
+                "child_total_bytes": c_bytes,
+                "child_synced_count": c_synced,
+                "child_trashed_count": c_trashed,
+                "child_untracked_count": c_untracked,
+                "child_untracked_folder_count": c_untracked_folders,
+            }
+        else:
+            dir_total_files += 1
+            if node_status == "synced":
+                dir_synced_files += 1
+            elif node_status == "trashed":
+                dir_trashed_files += 1
+            else:
+                dir_untracked_files += 1
+
+        merged_tags = []
+        if matched_node:
+            merged_tags = list(dict.fromkeys((matched_node.tags or []) + (matched_node.ai_tags or [])))
+
         entries.append({
             "name": name,
+            "db_name": matched_node.name if matched_node else None,
             "relative_path": rel_path,
             "full_path": full_path,
             "is_dir": is_dir,
-            "size": 0 if is_dir else stat_info.st_size,
+            "size": child_stats.get("child_total_bytes", 0) if is_dir else stat_info.st_size,
             "modified_at": datetime.utcfromtimestamp(stat_info.st_mtime).isoformat() + "Z",
             "mime_type": "folder" if is_dir else (get_mime_type(name) or "application/octet-stream"),
-            "status": "synced" if matched_node else "untracked",
+            "status": node_status,
             "node_id": str(matched_node.id) if matched_node else None,
             "owner_id": matched_node.owner_id if matched_node else None,
             "owner_username": owner_map.get(matched_node.owner_id, f"User #{matched_node.owner_id}") if matched_node else None,
             "is_trashed": bool(matched_node.is_trashed) if matched_node else False,
+            "tags": merged_tags,
+            **child_stats,
         })
 
     breadcrumbs = []
@@ -944,11 +1109,47 @@ def inspect_directory_against_db(root_path, subpath="", owner_map=None):
         "current_subpath": rel.replace("\\", "/"),
         "current_path": target_dir,
         "breadcrumbs": breadcrumbs,
+        "summary": {
+            "contains_files": dir_total_files > 0,
+            "total_files": dir_total_files,
+            "total_folders": dir_total_folders,
+            "synced_files": dir_synced_files,
+            "trashed_files": dir_trashed_files,
+            "untracked_files": dir_untracked_files,
+        },
         "entries": entries,
     }
 
 
-def _get_or_create_folder_node(owner_id, parent_node, name, disk, dir_path=None):
+def _get_or_create_folder_node(
+    owner_id,
+    parent_node,
+    name,
+    disk,
+    dir_path=None,
+    restore_trashed=False,
+    folder_cache_by_path=None,
+):
+    abs_dir = os.path.abspath(dir_path) if dir_path else None
+    norm_dir = _norm_path(abs_dir) if abs_dir else None
+
+    if norm_dir and folder_cache_by_path and norm_dir in folder_cache_by_path:
+        cached = folder_cache_by_path[norm_dir]
+        linked = False
+        if cached.is_trashed and restore_trashed:
+            cached.is_trashed = False
+            cached.trashed_at = None
+            cached.parent = parent_node
+            cached.disk = disk
+            cached.save()
+            linked = True
+        elif not cached.file_path and abs_dir:
+            cached.file_path = abs_dir
+            cached.disk = disk
+            cached.save()
+            linked = True
+        return cached, False, linked
+
     existing = Node.objects.filter(
         owner_id=owner_id,
         parent=parent_node,
@@ -956,8 +1157,44 @@ def _get_or_create_folder_node(owner_id, parent_node, name, disk, dir_path=None)
         name__iexact=name,
         is_trashed=False,
     ).first()
+
+    if not existing and abs_dir:
+        existing = Node.objects.filter(
+            owner_id=owner_id,
+            type="FOLDER",
+            file_path=abs_dir,
+            is_trashed=False,
+        ).first()
+
+    if not existing and restore_trashed:
+        trashed = Node.objects.filter(
+            owner_id=owner_id,
+            parent=parent_node,
+            type="FOLDER",
+            name__iexact=name,
+            is_trashed=True,
+        ).first()
+        if trashed:
+            trashed.is_trashed = False
+            trashed.trashed_at = None
+            trashed.disk = disk
+            if abs_dir:
+                trashed.file_path = abs_dir
+            trashed.save()
+            if norm_dir and folder_cache_by_path is not None:
+                folder_cache_by_path[norm_dir] = trashed
+            return trashed, False, True
+
     if existing:
-        return existing, False
+        linked = False
+        if abs_dir and (not existing.file_path or not os.path.exists(existing.file_path)):
+            existing.file_path = abs_dir
+            existing.disk = disk
+            existing.save()
+            linked = True
+        if norm_dir and folder_cache_by_path is not None:
+            folder_cache_by_path[norm_dir] = existing
+        return existing, False, linked
 
     folder = Node(
         name=name,
@@ -965,41 +1202,120 @@ def _get_or_create_folder_node(owner_id, parent_node, name, disk, dir_path=None)
         owner_id=owner_id,
         parent=parent_node,
         disk=disk,
-        file_path=os.path.abspath(dir_path) if dir_path else None,
+        file_path=abs_dir,
     )
     folder.save()
-    return folder, True
+    if norm_dir and folder_cache_by_path is not None:
+        folder_cache_by_path[norm_dir] = folder
+    return folder, True, False
 
 
-def _ensure_folder_hierarchy(owner_id, base_parent, rel_dir_parts, disk, root_fs_path):
+def _ensure_folder_hierarchy(
+    owner_id,
+    base_parent,
+    rel_dir_parts,
+    disk,
+    root_fs_path,
+    restore_trashed=False,
+    folder_cache_by_path=None,
+):
     current_parent = base_parent
     folders_created = 0
+    folders_linked = 0
     cur_fs = os.path.abspath(root_fs_path)
     for part in rel_dir_parts:
         if not part or part == ".":
             continue
         cur_fs = os.path.abspath(os.path.join(cur_fs, part))
-        current_parent, created = _get_or_create_folder_node(
+        current_parent, created, linked = _get_or_create_folder_node(
             owner_id=owner_id,
             parent_node=current_parent,
             name=part,
             disk=disk,
             dir_path=cur_fs,
+            restore_trashed=restore_trashed,
+            folder_cache_by_path=folder_cache_by_path,
         )
         if created:
             folders_created += 1
-    return current_parent, folders_created
+        elif linked:
+            folders_linked += 1
+    return current_parent, folders_created, folders_linked
 
 
-def _index_single_file_to_db(abs_file_path, owner_id, parent_node, disk, auto_tag=True):
-    """Create a MongoDB Node pointing in-place to an existing file on disk."""
-    existing_by_path = Node.objects.filter(file_path=abs_file_path).first()
-    if existing_by_path:
-        return existing_by_path, False
+def _index_single_file_to_db(
+    abs_file_path,
+    owner_id,
+    parent_node,
+    disk,
+    auto_tag=True,
+    force_resync=False,
+    restore_trashed=False,
+    assign_parent_on_existing=False,
+    existing_files_cache=None,
+):
+    """Create or refresh a MongoDB Node pointing in-place to an existing file on disk."""
+    norm_target = _norm_path(abs_file_path)
+    existing = existing_files_cache.get(norm_target) if existing_files_cache is not None else None
+    if existing is None:
+        existing = Node.objects.filter(owner_id=owner_id, file_path=abs_file_path, type="FILE").first()
+        if existing is None:
+            for candidate in Node.objects.filter(owner_id=owner_id, type="FILE"):
+                if candidate.file_path and _norm_path(candidate.file_path) == norm_target:
+                    existing = candidate
+                    break
+
+    file_size = os.path.getsize(abs_file_path)
+
+    if existing:
+        if existing.is_trashed:
+            if not restore_trashed:
+                return existing, "trashed_skipped"
+            existing.is_trashed = False
+            existing.trashed_at = None
+            existing.parent = parent_node
+            existing.disk = disk
+            existing.file_path = abs_file_path
+            existing.size = file_size
+            existing.file_hash = _compute_sha256(abs_file_path)
+            existing.updated_at = datetime.utcnow()
+            existing.save()
+            if auto_tag:
+                try:
+                    from .ai_services import auto_generate_tags_and_categorize
+                    auto_generate_tags_and_categorize(existing)
+                except Exception:
+                    pass
+            return existing, "restored"
+
+        needs_update = force_resync or (existing.size != file_size) or (not existing.file_hash)
+        if assign_parent_on_existing and parent_node is not None and (
+            not existing.parent or str(existing.parent.id) != str(parent_node.id)
+        ):
+            existing.parent = parent_node
+            needs_update = True
+
+        if existing.size != file_size or not existing.file_hash:
+            existing.size = file_size
+            existing.file_hash = _compute_sha256(abs_file_path)
+
+        if needs_update:
+            existing.disk = disk or existing.disk
+            existing.file_path = abs_file_path
+            existing.updated_at = datetime.utcnow()
+            existing.save()
+            if auto_tag and (force_resync or not existing.ai_tags):
+                try:
+                    from .ai_services import auto_generate_tags_and_categorize
+                    auto_generate_tags_and_categorize(existing)
+                except Exception:
+                    pass
+            return existing, "updated"
+
+        return existing, "skipped"
 
     raw_name = os.path.basename(abs_file_path)
     safe_name = resolve_unique_filename(owner_id, parent_node, raw_name)
-    file_size = os.path.getsize(abs_file_path)
     file_hash = _compute_sha256(abs_file_path)
 
     node = Node(
@@ -1013,6 +1329,8 @@ def _index_single_file_to_db(abs_file_path, owner_id, parent_node, disk, auto_ta
         file_hash=file_hash,
     )
     node.save()
+    if existing_files_cache is not None:
+        existing_files_cache[norm_target] = node
 
     mime, _ = mimetypes.guess_type(safe_name)
     if mime and mime.startswith("video/") and disk and disk.mount_path:
@@ -1033,7 +1351,7 @@ def _index_single_file_to_db(abs_file_path, owner_id, parent_node, disk, auto_ta
         except Exception:
             pass
 
-    return node, True
+    return node, "created"
 
 
 def sync_mapping_to_user_db(
@@ -1043,10 +1361,12 @@ def sync_mapping_to_user_db(
     target_parent_id=None,
     prune_orphans=False,
     auto_tag=True,
+    force_resync=False,
+    restore_trashed=False,
 ):
     """
-    Walk files directly placed inside mapping.storage_path and register untracked items
-    into the user's MongoDB Node database without copying or duplicating bytes.
+    Walk files & folders inside mapping.storage_path (or selected relative_paths)
+    and register/refresh items in the user's MongoDB Node database without copying bytes.
     """
     owner_id = int(target_user_id or mapping.user_id)
     root_path = os.path.abspath(mapping.storage_path)
@@ -1055,10 +1375,20 @@ def sync_mapping_to_user_db(
 
     base_parent = None
     if target_parent_id:
-        base_parent = Node.objects.filter(id=target_parent_id, owner_id=owner_id, type="FOLDER", is_trashed=False).first()
+        base_parent = Node.objects.filter(
+            id=target_parent_id,
+            owner_id=owner_id,
+            type="FOLDER",
+            is_trashed=False,
+        ).first()
 
-    # Collect target files (either selected relative_paths or full root walk)
+    # Collect BOTH directories and files so empty folders, nested subfolders,
+    # and individual folder syncs all register reliably.
+    dirs_to_ensure = []
     files_to_check = []
+    seen_dirs = set()
+    seen_files = set()
+
     if relative_paths:
         for rel in relative_paths:
             clean_rel = (rel or "").strip().lstrip("/\\")
@@ -1068,54 +1398,111 @@ def sync_mapping_to_user_db(
             if not _is_path_within(cand, root_path) or not os.path.exists(cand):
                 continue
             if os.path.isfile(cand):
-                if not _is_ignored_entry(os.path.basename(cand)):
+                if not _is_ignored_entry(os.path.basename(cand)) and _norm_path(cand) not in seen_files:
+                    seen_files.add(_norm_path(cand))
                     files_to_check.append(cand)
             elif os.path.isdir(cand):
-                for r_dir, dirs, fnames in os.walk(cand):
-                    dirs[:] = [d for d in dirs if not _is_ignored_entry(d)]
-                    for fn in fnames:
-                        if not _is_ignored_entry(fn):
-                            files_to_check.append(os.path.abspath(os.path.join(r_dir, fn)))
+                if _norm_path(cand) != _norm_path(root_path) and _norm_path(cand) not in seen_dirs:
+                    seen_dirs.add(_norm_path(cand))
+                    dirs_to_ensure.append(cand)
+                sub_dirs, sub_files = _walk_directory(cand)
+                for sd in sub_dirs:
+                    if _norm_path(sd) not in seen_dirs:
+                        seen_dirs.add(_norm_path(sd))
+                        dirs_to_ensure.append(sd)
+                for sf in sub_files:
+                    if _norm_path(sf) not in seen_files:
+                        seen_files.add(_norm_path(sf))
+                        files_to_check.append(sf)
     else:
-        for r_dir, dirs, fnames in os.walk(root_path):
-            dirs[:] = [d for d in dirs if not _is_ignored_entry(d)]
-            for fn in fnames:
-                if not _is_ignored_entry(fn):
-                    files_to_check.append(os.path.abspath(os.path.join(r_dir, fn)))
+        sub_dirs, sub_files = _walk_directory(root_path)
+        for sd in sub_dirs:
+            if _norm_path(sd) not in seen_dirs:
+                seen_dirs.add(_norm_path(sd))
+                dirs_to_ensure.append(sd)
+        for sf in sub_files:
+            if _norm_path(sf) not in seen_files:
+                seen_files.add(_norm_path(sf))
+                files_to_check.append(sf)
+
+    # Pre-load user's existing file & folder caches for fast normalized lookups
+    existing_files_cache = {}
+    folder_cache_by_path = {}
+    try:
+        for n in Node.objects.filter(owner_id=owner_id):
+            if not n.file_path:
+                continue
+            np = _norm_path(n.file_path)
+            if n.type == "FILE":
+                if np not in existing_files_cache or not n.is_trashed:
+                    existing_files_cache[np] = n
+            elif n.type == "FOLDER":
+                if np not in folder_cache_by_path or not n.is_trashed:
+                    folder_cache_by_path[np] = n
+    except Exception:
+        pass
 
     folders_created = 0
+    folders_linked = 0
     files_indexed = 0
+    files_updated = 0
+    files_restored = 0
     skipped_existing = 0
+    trashed_skipped = 0
     indexed_bytes = 0
 
-    # Also create empty selected directories if relative_paths explicitly contained an empty dir
-    if relative_paths:
-        for rel in relative_paths:
-            clean_rel = (rel or "").strip().lstrip("/\\")
-            if not clean_rel:
-                continue
-            cand = os.path.abspath(os.path.join(root_path, clean_rel))
-            if _is_path_within(cand, root_path) and os.path.isdir(cand):
-                parts = [p for p in os.path.relpath(cand, root_path).replace("\\", "/").split("/") if p and p != "."]
-                _, f_cnt = _ensure_folder_hierarchy(owner_id, base_parent, parts, mapping.disk, root_path)
-                folders_created += f_cnt
+    for abs_dpath in dirs_to_ensure:
+        rel_dir = os.path.relpath(abs_dpath, root_path)
+        parts = [] if rel_dir in (".", "") else [p for p in rel_dir.replace("\\", "/").split("/") if p and p != "."]
+        if parts:
+            _, f_cnt, f_lnk = _ensure_folder_hierarchy(
+                owner_id,
+                base_parent,
+                parts,
+                mapping.disk,
+                root_path,
+                restore_trashed=restore_trashed,
+                folder_cache_by_path=folder_cache_by_path,
+            )
+            folders_created += f_cnt
+            folders_linked += f_lnk
 
     for abs_fpath in files_to_check:
         rel_dir = os.path.relpath(os.path.dirname(abs_fpath), root_path)
-        dir_parts = [] if rel_dir in (".", "") else [p for p in rel_dir.replace("\\", "/").split("/") if p]
-        parent_node, f_cnt = _ensure_folder_hierarchy(owner_id, base_parent, dir_parts, mapping.disk, root_path)
+        dir_parts = [] if rel_dir in (".", "") else [p for p in rel_dir.replace("\\", "/").split("/") if p and p != "."]
+        parent_node, f_cnt, f_lnk = _ensure_folder_hierarchy(
+            owner_id,
+            base_parent,
+            dir_parts,
+            mapping.disk,
+            root_path,
+            restore_trashed=restore_trashed,
+            folder_cache_by_path=folder_cache_by_path,
+        )
         folders_created += f_cnt
+        folders_linked += f_lnk
 
-        node, created = _index_single_file_to_db(
+        node, outcome = _index_single_file_to_db(
             abs_fpath,
             owner_id=owner_id,
             parent_node=parent_node,
             disk=mapping.disk,
             auto_tag=auto_tag,
+            force_resync=force_resync,
+            restore_trashed=restore_trashed,
+            assign_parent_on_existing=bool(target_parent_id),
+            existing_files_cache=existing_files_cache,
         )
-        if created:
+        if outcome == "created":
             files_indexed += 1
             indexed_bytes += node.size or 0
+        elif outcome == "restored":
+            files_restored += 1
+            indexed_bytes += node.size or 0
+        elif outcome == "updated":
+            files_updated += 1
+        elif outcome == "trashed_skipped":
+            trashed_skipped += 1
         else:
             skipped_existing += 1
 
@@ -1139,9 +1526,16 @@ def sync_mapping_to_user_db(
         "mapping_id": str(mapping.id),
         "user_id": owner_id,
         "storage_path": root_path,
+        "total_scanned_files": len(files_to_check),
+        "total_scanned_folders": len(dirs_to_ensure),
+        "is_empty_on_disk": len(files_to_check) == 0 and len(dirs_to_ensure) == 0,
         "folders_created": folders_created,
+        "folders_linked": folders_linked,
         "files_indexed": files_indexed,
+        "files_updated": files_updated,
+        "files_restored": files_restored,
         "skipped_existing": skipped_existing,
+        "trashed_skipped": trashed_skipped,
         "orphans_removed": orphans_removed,
         "indexed_bytes": indexed_bytes,
     }
@@ -1201,11 +1595,13 @@ def assign_hdd_path_to_user(
             )
             return sync_mapping_to_user_db(mapping, target_user_id=owner_id, target_parent_id=target_parent_id)
         else:
-            node, created = _index_single_file_to_db(abs_src, owner_id=owner_id, parent_node=base_parent, disk=target_disk)
+            node, outcome = _index_single_file_to_db(abs_src, owner_id=owner_id, parent_node=base_parent, disk=target_disk)
+            created = outcome in ("created", "restored")
             get_user_quota_info(owner_id)
             refresh_disk_usage(target_disk)
             return {
-                "files_indexed": 1 if created else 0,
+                "files_indexed": 1 if outcome == "created" else 0,
+                "files_restored": 1 if outcome == "restored" else 0,
                 "skipped_existing": 0 if created else 1,
                 "folders_created": 0,
                 "indexed_bytes": node.size if created else 0,
@@ -1299,6 +1695,43 @@ def manipulate_mapping_data(action, **kwargs):
             refresh_disk_usage(disk)
         return {"removed_node_id": str(node_id)}
 
+    elif action == "restore_node":
+        node_id = kwargs.get("node_id")
+        node = Node.objects.filter(id=node_id).first()
+        if not node:
+            raise ValueError("Node not found")
+        restore_node_recursive(node)
+        get_user_quota_info(node.owner_id)
+        return {"restored_node_id": str(node_id)}
+
+    elif action == "trash_node":
+        node_id = kwargs.get("node_id")
+        node = Node.objects.filter(id=node_id).first()
+        if not node:
+            raise ValueError("Node not found")
+        soft_delete_node_recursive(node)
+        get_user_quota_info(node.owner_id)
+        return {"trashed_node_id": str(node_id)}
+
+    elif action == "delete_node_permanent":
+        node_id = kwargs.get("node_id")
+        node = Node.objects.filter(id=node_id).first()
+        if not node:
+            raise ValueError("Node not found")
+        owner_id = node.owner_id
+        delete_node_recursive(node)
+        get_user_quota_info(owner_id)
+        return {"deleted_node_id": str(node_id)}
+
+    elif action == "retag_node":
+        node_id = kwargs.get("node_id")
+        node = Node.objects.filter(id=node_id).first()
+        if not node:
+            raise ValueError("Node not found")
+        from .ai_services import auto_generate_tags_and_categorize
+        tags = auto_generate_tags_and_categorize(node)
+        return {"node_id": str(node_id), "ai_tags": tags}
+
     elif action == "delete_untracked_path":
         path = os.path.abspath(kwargs.get("path") or "")
         if not path or not os.path.exists(path):
@@ -1336,3 +1769,206 @@ def manipulate_mapping_data(action, **kwargs):
         return {"quota": quota, "disk": disk_info}
 
     raise ValueError(f"Unsupported action: {action}")
+
+
+def get_admin_user_database_overview(
+    user_id,
+    view_mode="tree",
+    parent_id=None,
+    filter_by="all",
+    search_query="",
+    page=1,
+    page_size=100,
+):
+    """Build full MongoDB database inspector view for an Admin inspecting a specific user."""
+    uid = int(user_id)
+    all_nodes = list(Node.objects.filter(owner_id=uid))
+
+    nodes_by_id = {str(n.id): n for n in all_nodes}
+
+    def _build_folder_path(node_obj):
+        parts = []
+        seen = set()
+        cur = node_obj.parent
+        while cur is not None:
+            cid = str(cur.id)
+            if cid in seen:
+                break
+            seen.add(cid)
+            resolved = nodes_by_id.get(cid, cur)
+            parts.append(resolved.name)
+            cur = resolved.parent
+        parts.reverse()
+        return "/" + "/".join(parts) if parts else "/"
+
+    # Compute accurate stats
+    active_files = 0
+    active_folders = 0
+    active_bytes = 0
+    trashed_files = 0
+    trashed_folders = 0
+    trashed_bytes = 0
+    starred_count = 0
+    orphaned_files = 0
+
+    for n in all_nodes:
+        if n.is_starred and not n.is_trashed:
+            starred_count += 1
+        if n.type == "FILE":
+            if n.is_trashed:
+                trashed_files += 1
+                trashed_bytes += n.size or 0
+            else:
+                active_files += 1
+                active_bytes += n.size or 0
+            if not n.file_path or not os.path.exists(n.file_path):
+                orphaned_files += 1
+        else:
+            if n.is_trashed:
+                trashed_folders += 1
+            else:
+                active_folders += 1
+
+    # Breadcrumbs & current folder when browsing hierarchically
+    breadcrumbs = []
+    current_folder = None
+    target_parent_id = None
+    if parent_id and str(parent_id) not in ("", "root", "null", "None"):
+        target_parent_id = str(parent_id)
+        cur = nodes_by_id.get(target_parent_id)
+        if cur:
+            current_folder = {
+                "id": str(cur.id),
+                "name": cur.name,
+                "folder_path": _build_folder_path(cur),
+            }
+            trail = []
+            seen = set()
+            walker = cur
+            while walker is not None:
+                wid = str(walker.id)
+                if wid in seen:
+                    break
+                seen.add(wid)
+                trail.append({"id": wid, "name": walker.name})
+                walker = nodes_by_id.get(str(walker.parent.id)) if walker.parent else None
+            trail.reverse()
+            breadcrumbs = trail
+
+    q = (search_query or "").strip().lower()
+    filt = (filter_by or "all").strip().lower()
+
+    matched = []
+    for n in all_nodes:
+        # Filter by view mode first
+        if view_mode == "tree" and filt not in ("trash", "orphans", "starred") and not q:
+            n_parent_id = str(n.parent.id) if n.parent else None
+            if target_parent_id:
+                if n_parent_id != target_parent_id:
+                    continue
+            else:
+                if n_parent_id is not None:
+                    continue
+
+        if filt == "trash":
+            if not n.is_trashed:
+                continue
+        elif filt == "starred":
+            if not n.is_starred or n.is_trashed:
+                continue
+        elif filt == "orphans":
+            if n.type != "FILE" or (n.file_path and os.path.exists(n.file_path)):
+                continue
+        elif filt == "files":
+            if n.type != "FILE" or n.is_trashed:
+                continue
+        elif filt == "folders":
+            if n.type != "FOLDER" or n.is_trashed:
+                continue
+        else:
+            # 'all' shows active items in tree mode, or all items unless specifically viewing trash
+            if view_mode == "tree" and n.is_trashed:
+                continue
+
+        if q:
+            tags_str = " ".join((n.tags or []) + (n.ai_tags or [])).lower()
+            haystack = " ".join([
+                (n.name or "").lower(),
+                (n.file_path or "").lower(),
+                (n.ai_summary or "").lower(),
+                tags_str,
+            ])
+            if q not in haystack:
+                continue
+
+        matched.append(n)
+
+    # Folders first, then newest/alphabetical
+    matched.sort(
+        key=lambda x: (
+            0 if x.type == "FOLDER" else 1,
+            (x.name or "").lower(),
+        )
+    )
+
+    page = max(1, int(page or 1))
+    page_size = max(1, min(500, int(page_size or 100)))
+    total_items = len(matched)
+    total_pages = max(1, (total_items + page_size - 1) // page_size)
+    page = min(page, total_pages)
+    start = (page - 1) * page_size
+    page_items = matched[start : start + page_size]
+
+    serialized_nodes = []
+    for n in page_items:
+        exists_on_disk = (
+            bool(n.file_path and os.path.exists(n.file_path))
+            if n.type == "FILE"
+            else (bool(n.file_path and os.path.exists(n.file_path)) if n.file_path else True)
+        )
+        serialized_nodes.append({
+            "id": str(n.id),
+            "name": n.name,
+            "type": n.type,
+            "size": n.size or 0,
+            "mime_type": "folder" if n.type == "FOLDER" else (get_mime_type(n.name) or "application/octet-stream"),
+            "parent_id": str(n.parent.id) if n.parent else None,
+            "folder_path": _build_folder_path(n),
+            "disk_id": str(n.disk.id) if n.disk else None,
+            "disk_name": n.disk.name if n.disk else None,
+            "file_path": n.file_path,
+            "file_hash": n.file_hash,
+            "exists_on_disk": exists_on_disk,
+            "is_trashed": bool(n.is_trashed),
+            "trashed_at": n.trashed_at,
+            "is_starred": bool(n.is_starred),
+            "tags": list(n.tags or []),
+            "ai_tags": list(n.ai_tags or []),
+            "ai_summary": n.ai_summary or "",
+            "ocr_text_preview": (n.ocr_text or "")[:600],
+            "created_at": n.created_at,
+            "updated_at": n.updated_at,
+        })
+
+    return {
+        "stats": {
+            "active_files": active_files,
+            "active_folders": active_folders,
+            "active_bytes": active_bytes,
+            "trashed_files": trashed_files,
+            "trashed_folders": trashed_folders,
+            "trashed_bytes": trashed_bytes,
+            "starred_count": starred_count,
+            "orphaned_files": orphaned_files,
+            "total_nodes": len(all_nodes),
+        },
+        "breadcrumbs": breadcrumbs,
+        "current_folder": current_folder,
+        "nodes": serialized_nodes,
+        "pagination": {
+            "page": page,
+            "page_size": page_size,
+            "total_items": total_items,
+            "total_pages": total_pages,
+        },
+    }

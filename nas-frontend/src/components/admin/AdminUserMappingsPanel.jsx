@@ -70,6 +70,8 @@ export default function AdminUserMappingsPanel() {
   const [activeMappingId, setActiveMappingId] = useState(null)
   const [selectedRelPaths, setSelectedRelPaths] = useState([])
   const [targetParentId, setTargetParentId] = useState("")
+  const [restoreTrashed, setRestoreTrashed] = useState(false)
+  const [lastSyncReport, setLastSyncReport] = useState(null)
   const [copiedPath, setCopiedPath] = useState(null)
   const [rowBusyKey, setRowBusyKey] = useState(null)
 
@@ -156,14 +158,23 @@ export default function AdminUserMappingsPanel() {
     await browseMappingDirectory(mappingId, subpath)
   }
 
-  const handleSyncMapping = async (mappingId, relativePaths = null, pruneOrphans = false) => {
+  const handleSyncMapping = async (
+    mappingId,
+    relativePaths = null,
+    { pruneOrphans = false, forceResync = false, restoreTrashedOverride = null } = {}
+  ) => {
     const res = await syncMappingToDb(mappingId, {
       ...(relativePaths ? { relative_paths: relativePaths } : {}),
       ...(targetParentId ? { target_parent_id: targetParentId } : {}),
       prune_orphans: pruneOrphans,
+      force_resync: forceResync,
+      restore_trashed: restoreTrashedOverride ?? restoreTrashed,
     })
     if (res.success) {
       setSelectedRelPaths([])
+      if (res.data?.sync) {
+        setLastSyncReport(res.data.sync)
+      }
       if (activeMappingId === mappingId) {
         await browseMappingDirectory(mappingId, browseData?.current_subpath || "")
       }
@@ -479,6 +490,23 @@ export default function AdminUserMappingsPanel() {
                                   >
                                     {m.path_exists ? "Folder Ready" : "Missing on Disk"}
                                   </span>
+                                  {m.path_exists && (
+                                    <span
+                                      className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                                        !m.contains_files && (m.disk_folder_count || 0) === 0
+                                          ? "bg-white/10 text-muted-foreground"
+                                          : m.has_untracked
+                                          ? "bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                                          : "bg-emerald-500/10 text-emerald-300 border border-emerald-500/20"
+                                      }`}
+                                    >
+                                      {!m.contains_files && (m.disk_folder_count || 0) === 0
+                                        ? "Empty on HDD"
+                                        : m.has_untracked
+                                        ? `Has ${m.disk_file_count} files • +${m.untracked_count} new to add`
+                                        : `Has ${m.disk_file_count} files (All in DB)`}
+                                    </span>
+                                  )}
                                 </div>
 
                                 <div className="flex items-center gap-2">
@@ -504,7 +532,11 @@ export default function AdminUserMappingsPanel() {
                                 <Button
                                   size="sm"
                                   disabled={isSyncing || !m.path_exists}
-                                  onClick={() => handleSyncMapping(m.mapping_id)}
+                                  onClick={() =>
+                                    handleSyncMapping(m.mapping_id, null, {
+                                      forceResync: !m.has_untracked,
+                                    })
+                                  }
                                   className="h-8 text-xs"
                                 >
                                   {isSyncing ? (
@@ -516,7 +548,9 @@ export default function AdminUserMappingsPanel() {
                                     ? "Syncing..."
                                     : m.untracked_count > 0
                                     ? `Sync +${m.untracked_count} to DB`
-                                    : "Resync Folder"}
+                                    : (m.untracked_folder_count || 0) > 0
+                                    ? `Sync +${m.untracked_folder_count} Folders`
+                                    : "Resync & Retag"}
                                 </Button>
 
                                 <Button
@@ -630,15 +664,45 @@ export default function AdminUserMappingsPanel() {
                           </select>
                         )}
 
+                        <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground px-2 py-1 rounded-lg bg-white/5 border border-white/10 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={restoreTrashed}
+                            onChange={(e) => setRestoreTrashed(e.target.checked)}
+                          />
+                          Restore trashed
+                        </label>
+
                         {selectedRelPaths.length > 0 && (
                           <Button
                             size="sm"
                             disabled={syncingMappingId === activeMapping.mapping_id}
-                            onClick={() => handleSyncMapping(activeMapping.mapping_id, selectedRelPaths)}
+                            onClick={() =>
+                              handleSyncMapping(activeMapping.mapping_id, selectedRelPaths, {
+                                forceResync: true,
+                              })
+                            }
                             className="h-8 text-xs"
                           >
                             <FolderSync className="h-3.5 w-3.5 mr-1.5" />
-                            Index Selected ({selectedRelPaths.length})
+                            Sync Selected ({selectedRelPaths.length})
+                          </Button>
+                        )}
+
+                        {browseData?.current_subpath && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={syncingMappingId === activeMapping.mapping_id}
+                            onClick={() =>
+                              handleSyncMapping(activeMapping.mapping_id, [browseData.current_subpath], {
+                                forceResync: true,
+                              })
+                            }
+                            className="h-8 text-xs glass border-white/10"
+                          >
+                            <FolderSync className="h-3.5 w-3.5 mr-1.5" />
+                            Sync Current Folder
                           </Button>
                         )}
 
@@ -647,7 +711,9 @@ export default function AdminUserMappingsPanel() {
                             size="sm"
                             variant="destructive"
                             disabled={syncingMappingId === activeMapping.mapping_id}
-                            onClick={() => handleSyncMapping(activeMapping.mapping_id, null, true)}
+                            onClick={() =>
+                              handleSyncMapping(activeMapping.mapping_id, null, { pruneOrphans: true })
+                            }
                             className="h-8 text-xs"
                           >
                             <AlertTriangle className="h-3.5 w-3.5 mr-1.5" />
@@ -656,6 +722,40 @@ export default function AdminUserMappingsPanel() {
                         )}
                       </div>
                     </div>
+
+                    {browseData?.summary && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-white/[0.03] border border-white/10 text-xs">
+                        <span className="text-muted-foreground">
+                          {browseData.summary.contains_files ? (
+                            <>
+                              Folder contains <strong className="text-foreground">{browseData.summary.total_files}</strong> files across{" "}
+                              <strong className="text-foreground">{browseData.summary.total_folders}</strong> folders:{" "}
+                              <span className="text-emerald-400">{browseData.summary.synced_files} in DB</span>
+                              {browseData.summary.untracked_files > 0 && (
+                                <span className="text-amber-300 font-semibold">
+                                  {" "}• +{browseData.summary.untracked_files} untracked ready to add
+                                </span>
+                              )}
+                              {browseData.summary.trashed_files > 0 && (
+                                <span className="text-muted-foreground"> • {browseData.summary.trashed_files} in Trash</span>
+                              )}
+                            </>
+                          ) : browseData.summary.total_folders > 0 ? (
+                            `Contains ${browseData.summary.total_folders} subfolders (0 files found inside)`
+                          ) : (
+                            "Assigned folder currently has 0 files on physical HDD."
+                          )}
+                        </span>
+
+                        {lastSyncReport && lastSyncReport.mapping_id === activeMapping.mapping_id && (
+                          <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-primary/15 text-primary border border-primary/25">
+                            Last sync: {lastSyncReport.total_scanned_files ?? 0} scanned • {lastSyncReport.files_indexed ?? 0} added •{" "}
+                            {lastSyncReport.files_updated ?? 0} updated • {lastSyncReport.folders_created ?? 0} folders created •{" "}
+                            {lastSyncReport.skipped_existing ?? 0} already in DB
+                          </span>
+                        )}
+                      </div>
+                    )}
 
                     {/* BREADCRUMBS */}
                     <div className="flex items-center gap-1 flex-wrap text-xs">
@@ -723,20 +823,130 @@ export default function AdminUserMappingsPanel() {
                                       {entry.name}
                                     </button>
                                   ) : (
-                                    <p className="font-medium truncate">{entry.name}</p>
+                                    <p className="font-medium truncate">
+                                      {entry.name}
+                                      {entry.db_name && entry.db_name !== entry.name && (
+                                        <span className="ml-2 text-[11px] text-primary font-normal">
+                                          (DB: {entry.db_name})
+                                        </span>
+                                      )}
+                                    </p>
                                   )}
                                   <p className="text-[10px] text-muted-foreground">
-                                    {entry.is_dir ? "Folder on HDD" : `${formatBytes(entry.size)} • ${entry.mime_type}`}
+                                    {entry.is_dir
+                                      ? entry.contains_files
+                                        ? `${entry.child_file_count} files, ${entry.child_folder_count} subfolders • ${formatBytes(entry.child_total_bytes)}`
+                                        : entry.child_folder_count > 0
+                                        ? `${entry.child_folder_count} subfolders (0 files)`
+                                        : "Empty folder on HDD"
+                                      : `${formatBytes(entry.size)} • ${entry.mime_type}`}
                                     {entry.owner_username ? ` • Owner: ${entry.owner_username}` : ""}
                                   </p>
+                                  {entry.tags?.length > 0 && (
+                                    <div className="flex flex-wrap gap-1 mt-1">
+                                      {entry.tags.slice(0, 4).map((tag) => (
+                                        <span
+                                          key={tag}
+                                          className="px-1.5 py-0.5 rounded bg-primary/10 text-primary text-[9px]"
+                                        >
+                                          #{tag}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
                                 </div>
                               </div>
 
                               <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-                                {entry.status === "synced" ? (
-                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
-                                    In DB
-                                  </span>
+                                {entry.is_dir ? (
+                                  <>
+                                    {(entry.child_untracked_count || 0) > 0 || entry.status === "untracked" ? (
+                                      <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                        {entry.child_untracked_count > 0
+                                          ? `+${entry.child_untracked_count} untracked inside`
+                                          : "Untracked Folder"}
+                                      </span>
+                                    ) : (
+                                      <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                                        {entry.child_file_count > 0
+                                          ? `${entry.child_synced_count}/${entry.child_file_count} in DB`
+                                          : "In DB"}
+                                      </span>
+                                    )}
+                                    <Button
+                                      size="sm"
+                                      variant={
+                                        (entry.child_untracked_count || 0) > 0 || entry.status === "untracked"
+                                          ? "default"
+                                          : "outline"
+                                      }
+                                      disabled={syncingMappingId === activeMapping.mapping_id}
+                                      onClick={() =>
+                                        handleSyncMapping(activeMapping.mapping_id, [entry.relative_path], {
+                                          forceResync: entry.status === "synced" && (entry.child_untracked_count || 0) === 0,
+                                        })
+                                      }
+                                      className="h-7 px-2.5 text-[11px]"
+                                    >
+                                      <FolderSync className="h-3 w-3 mr-1" />
+                                      {(entry.child_untracked_count || 0) > 0 || entry.status === "untracked"
+                                        ? `Sync Folder${entry.child_untracked_count > 0 ? ` (+${entry.child_untracked_count})` : ""}`
+                                        : "Resync & Retag"}
+                                    </Button>
+                                    {entry.status === "untracked" && (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => handleDeleteUntracked(entry.full_path)}
+                                        className="h-7 w-7 rounded-lg bg-red-500/15 text-red-400 hover:bg-red-500/25 flex items-center justify-center"
+                                        title="Delete untracked folder from HDD"
+                                      >
+                                        {isBusy ? (
+                                          <Loader2 className="h-3 w-3 animate-spin" />
+                                        ) : (
+                                          <Trash2 className="h-3 w-3" />
+                                        )}
+                                      </button>
+                                    )}
+                                  </>
+                                ) : entry.status === "synced" ? (
+                                  <>
+                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                                      In DB
+                                    </span>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      disabled={syncingMappingId === activeMapping.mapping_id}
+                                      onClick={() =>
+                                        handleSyncMapping(activeMapping.mapping_id, [entry.relative_path], {
+                                          forceResync: true,
+                                        })
+                                      }
+                                      className="h-7 px-2 text-[11px] glass border-white/10"
+                                      title="Refresh metadata & AI tags"
+                                    >
+                                      Resync
+                                    </Button>
+                                  </>
+                                ) : entry.status === "trashed" ? (
+                                  <>
+                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                      In Trash
+                                    </span>
+                                    <Button
+                                      size="sm"
+                                      disabled={syncingMappingId === activeMapping.mapping_id}
+                                      onClick={() =>
+                                        handleSyncMapping(activeMapping.mapping_id, [entry.relative_path], {
+                                          restoreTrashedOverride: true,
+                                        })
+                                      }
+                                      className="h-7 px-2.5 text-[11px]"
+                                    >
+                                      Restore &amp; Sync
+                                    </Button>
+                                  </>
                                 ) : (
                                   <>
                                     <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">

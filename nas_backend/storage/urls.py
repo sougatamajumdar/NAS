@@ -13,6 +13,8 @@ from .views import (
     AdminOllamaTestView,
     AdminQuotaView,
     AdminSystemSettingsView,
+    AdminUserDatabaseFileView,
+    AdminUserDatabaseView,
     AdminUserMappingDetailView,
     AdminUserMappingsView,
     AdminUserView,
@@ -206,6 +208,8 @@ urlpatterns = [
 
     path("admin/users/", AdminUserView.as_view(), name="admin-users"),
     path("admin/users/<int:user_id>/", AdminUserView.as_view(), name="admin-user-detail"),
+    path("admin/user-database/<int:user_id>/download/<str:node_id>/", AdminUserDatabaseFileView.as_view(), name="admin-user-database-download"),
+    path("admin/user-database/<int:user_id>/", AdminUserDatabaseView.as_view(), name="admin-user-database"),
     path("admin/quotas/", AdminQuotaView.as_view(), name="admin-quotas"),
     path("admin/quotas/<int:user_id>/", AdminQuotaView.as_view(), name="admin-quota-detail"),
     path("admin/dashboard/stats/", AdminDashboardStatsView.as_view(), name="admin-dashboard-stats"),
