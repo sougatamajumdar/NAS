@@ -66,10 +66,16 @@ class NodeListSerializer(serializers.Serializer):
     ai_tags = serializers.ListField(child=serializers.CharField(), default=list)
 
     def get_parent_id(self, obj):
-        return str(obj.parent.id) if obj.parent else None
+        try:
+            return str(obj.parent.id) if obj.parent else None
+        except Exception:
+            return None
 
     def get_parent_name(self, obj):
-        return obj.parent.name if obj.parent else None
+        try:
+            return obj.parent.name if obj.parent else None
+        except Exception:
+            return None
 
     def get_mime_type(self, obj):
         if obj.type != "FILE":

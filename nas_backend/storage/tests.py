@@ -1129,6 +1129,7 @@ class AdminUserStorageMappingTests(TestCase):
             # Admin API endpoint access works
             self.client.force_login(self.admin)
             with patch.object(Node, "objects", node_mgr), \
+                 patch.object(Node, "save", new=lambda self_n, *a, **kw: _mock_save_node(saved_nodes, self_n)), \
                  patch.object(UserStorageMapping, "objects", MagicMock(filter=lambda **kw: [])), \
                  patch("storage.views.get_user_quota_info", return_value={"used_bytes": 20, "max_bytes": 1000}):
                 resp_ok = self.client.get(f"/api/admin/user-database/{self.user.id}/?view_mode=all")
@@ -1136,6 +1137,29 @@ class AdminUserStorageMappingTests(TestCase):
                 payload = resp_ok.json().get("data", resp_ok.json())
                 self.assertEqual(payload["user"]["username"], "mapuser")
                 self.assertEqual(payload["stats"]["active_files"], 1)
+
+                # Stranded foreign/broken parent must STILL appear in Root Folder Tree and heal cleanly
+                foreign_parent = Node(id=ObjectId(), name="OtherUserFolder", type="FOLDER", owner_id=self.user2.id)
+                stranded = Node(
+                    id=ObjectId(),
+                    name="stranded.txt",
+                    type="FILE",
+                    owner_id=self.user.id,
+                    parent=foreign_parent,
+                    disk=disk,
+                    file_path=file_path,
+                    size=20,
+                )
+                saved_nodes.append(stranded)
+                root_tree = get_admin_user_database_overview(self.user.id, view_mode="tree", parent_id=None)
+                root_names = [n["name"] for n in root_tree["nodes"]]
+                self.assertIn("stranded.txt", root_names)
+                self.assertEqual(root_tree["stats"]["unlinked_parent_count"], 1)
+
+                from storage.services import repair_user_broken_parents
+                repaired = repair_user_broken_parents(self.user.id)
+                self.assertEqual(repaired, 1)
+                self.assertIsNone(stranded.parent)
 
     def test_assign_path_and_manipulate_safety_guards(self):
         from storage.services import assign_hdd_path_to_user, manipulate_mapping_data
@@ -1179,14 +1203,39 @@ class AdminUserStorageMappingTests(TestCase):
                 self.assertEqual(len(saved_mappings), 1)
                 self.assertEqual(saved_nodes[0].owner_id, self.user.id)
 
-                # Reassign node ownership to user2
+                # Reassign node ownership to user2 with physical relocation
+                user2_vault = os.path.join(tmp_dir, "users", f"user_{self.user2.id}", "storage_1")
                 reassigned = manipulate_mapping_data(
                     "reassign_owner",
                     node_id=str(saved_nodes[0].id),
                     target_user_id=self.user2.id,
+                    move_physical=True,
                 )
                 self.assertEqual(reassigned["new_owner_id"], self.user2.id)
                 self.assertEqual(saved_nodes[0].owner_id, self.user2.id)
+                self.assertIsNone(saved_nodes[0].parent)
+                self.assertFalse(saved_nodes[0].is_trashed)
+                self.assertTrue(os.path.exists(reassigned["moved_physical_path"]))
+                self.assertTrue(reassigned["moved_physical_path"].startswith(user2_vault))
+
+                # Create folder + move reassigned item into it + rename
+                created_f = manipulate_mapping_data(
+                    "create_user_folder",
+                    user_id=self.user2.id,
+                    name="InboxFromAdmin",
+                )
+                self.assertTrue(created_f["created"])
+                manipulate_mapping_data(
+                    "move_node",
+                    node_id=str(saved_nodes[0].id),
+                    target_parent_id=created_f["folder_id"],
+                )
+                manipulate_mapping_data(
+                    "rename_node",
+                    node_id=str(saved_nodes[0].id),
+                    new_name="renamed_sunset.jpg",
+                )
+                self.assertEqual(saved_nodes[0].name, "renamed_sunset.jpg")
 
                 # Deleting root mount path must be blocked
                 with self.assertRaises(ValueError):

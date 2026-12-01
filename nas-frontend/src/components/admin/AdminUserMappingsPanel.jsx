@@ -27,7 +27,7 @@ import { formatBytes } from "@/utils/formatters"
 import { copyToClipboard } from "@/utils/clipboard"
 import { toast } from "sonner"
 
-export default function AdminUserMappingsPanel() {
+export default function AdminUserMappingsPanel({ initialUserId = null, onOpenDatabase = null }) {
   const {
     users,
     userMappings,
@@ -56,8 +56,12 @@ export default function AdminUserMappingsPanel() {
   } = useAdminStore()
 
   const [userSearch, setUserSearch] = useState("")
-  const [selectedUserId, setSelectedUserId] = useState(null)
+  const [selectedUserId, setSelectedUserId] = useState(
+    initialUserId ? Number(initialUserId) : null
+  )
   const [workspaceTab, setWorkspaceTab] = useState("mappings") // 'mappings' | 'db' | 'assign'
+  const [movePhysicalOnReassign, setMovePhysicalOnReassign] = useState(true)
+  const [newHddFolderName, setNewHddFolderName] = useState("")
 
   // Mapping create form
   const [newMapDiskId, setNewMapDiskId] = useState("")
@@ -88,6 +92,12 @@ export default function AdminUserMappingsPanel() {
   useEffect(() => {
     fetchUserMappings()
   }, [fetchUserMappings])
+
+  useEffect(() => {
+    if (initialUserId) {
+      setSelectedUserId(Number(initialUserId))
+    }
+  }, [initialUserId])
 
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase()
@@ -227,6 +237,7 @@ export default function AdminUserMappingsPanel() {
         action: "reassign_owner",
         node_id: nodeId,
         target_user_id: Number(targetUid),
+        move_physical: movePhysicalOnReassign,
       })
       if (res.success) {
         if (activeMappingId) {
@@ -388,25 +399,39 @@ export default function AdminUserMappingsPanel() {
                   </p>
                 </div>
 
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={manipulatingLoading}
-                  onClick={() =>
-                    manipulateMapping({
-                      action: "recalculate_usage",
-                      user_id: selectedUser.user_id,
-                    })
-                  }
-                  className="glass border-white/10 text-xs shrink-0"
-                >
-                  {manipulatingLoading ? (
-                    <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {onOpenDatabase && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => onOpenDatabase(selectedUser.user_id)}
+                      className="glass border-white/10 text-xs"
+                    >
+                      <Database className="h-3.5 w-3.5 mr-1.5" />
+                      Open User Data &amp; DB
+                    </Button>
                   )}
-                  Recalculate Quota
-                </Button>
+
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={manipulatingLoading}
+                    onClick={() =>
+                      manipulateMapping({
+                        action: "recalculate_usage",
+                        user_id: selectedUser.user_id,
+                      })
+                    }
+                    className="glass border-white/10 text-xs"
+                  >
+                    {manipulatingLoading ? (
+                      <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+                    )}
+                    Recalculate Quota
+                  </Button>
+                </div>
               </div>
 
               <div className="flex flex-wrap gap-1.5 p-1 rounded-2xl bg-white/[0.04] border border-white/10">
@@ -613,6 +638,7 @@ export default function AdminUserMappingsPanel() {
                                   }`}
                                 >
                                   {m.untracked_count} files ({formatBytes(m.untracked_bytes)})
+                                  {m.other_owner_count > 0 ? ` • ${m.other_owner_count} owned by other` : ""}
                                 </p>
                               </div>
                               <div>
@@ -757,27 +783,62 @@ export default function AdminUserMappingsPanel() {
                       </div>
                     )}
 
-                    {/* BREADCRUMBS */}
-                    <div className="flex items-center gap-1 flex-wrap text-xs">
-                      <button
-                        type="button"
-                        onClick={() => handleInspectMapping(activeMapping.mapping_id, "")}
-                        className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 font-medium"
-                      >
-                        Root
-                      </button>
-                      {(browseData?.breadcrumbs || []).map((bc) => (
-                        <div key={bc.subpath} className="flex items-center gap-1">
-                          <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-                          <button
-                            type="button"
-                            onClick={() => handleInspectMapping(activeMapping.mapping_id, bc.subpath)}
-                            className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 font-medium"
-                          >
-                            {bc.name}
-                          </button>
-                        </div>
-                      ))}
+                    {/* BREADCRUMBS & NEW HDD SUBFOLDER */}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-center gap-1 flex-wrap text-xs">
+                        <button
+                          type="button"
+                          onClick={() => handleInspectMapping(activeMapping.mapping_id, "")}
+                          className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 font-medium"
+                        >
+                          Root
+                        </button>
+                        {(browseData?.breadcrumbs || []).map((bc) => (
+                          <div key={bc.subpath} className="flex items-center gap-1">
+                            <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                            <button
+                              type="button"
+                              onClick={() => handleInspectMapping(activeMapping.mapping_id, bc.subpath)}
+                              className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 font-medium"
+                            >
+                              {bc.name}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <Input
+                          value={newHddFolderName}
+                          onChange={(e) => setNewHddFolderName(e.target.value)}
+                          placeholder="New HDD subfolder..."
+                          className="h-8 w-40 glass bg-white/5 border-white/10 text-xs"
+                        />
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={!newHddFolderName.trim() || manipulatingLoading}
+                          onClick={async () => {
+                            const res = await manipulateMapping({
+                              action: "create_hdd_subfolder",
+                              mapping_id: activeMapping.mapping_id,
+                              subpath: browseData?.current_subpath || "",
+                              name: newHddFolderName.trim(),
+                            })
+                            if (res.success) {
+                              setNewHddFolderName("")
+                              await browseMappingDirectory(
+                                activeMapping.mapping_id,
+                                browseData?.current_subpath || ""
+                              )
+                            }
+                          }}
+                          className="h-8 px-2.5 text-xs glass border-white/10"
+                        >
+                          <FolderPlus className="h-3.5 w-3.5 mr-1" />
+                          Create
+                        </Button>
+                      </div>
                     </div>
 
                     {browseLoading ? (
@@ -1105,7 +1166,15 @@ export default function AdminUserMappingsPanel() {
                     </p>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground px-2.5 py-1.5 rounded-xl bg-white/5 border border-white/10 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={movePhysicalOnReassign}
+                        onChange={(e) => setMovePhysicalOnReassign(e.target.checked)}
+                      />
+                      Move physical file to target HDD vault
+                    </label>
                     <Input
                       value={dbSearch}
                       onChange={(e) => setDbSearch(e.target.value)}

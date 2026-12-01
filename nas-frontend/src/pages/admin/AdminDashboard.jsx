@@ -556,7 +556,10 @@ export default function AdminDashboard() {
 
       {/* TAB 3: USER DATA & DATABASE INSPECTOR */}
       {activeTab === "user-db" && (
-        <AdminUserDatabasePanel initialUserId={inspectedUserId} />
+        <AdminUserDatabasePanel
+          initialUserId={inspectedUserId}
+          onOpenMappings={(uid) => setTab("mappings", { userId: String(uid) })}
+        />
       )}
 
       {/* TAB 4: USERS & QUOTAS */}
@@ -771,7 +774,12 @@ export default function AdminDashboard() {
       )}
 
       {/* TAB 6: USER STORAGE MAPPINGS & DIRECT HDD SYNC */}
-      {activeTab === "mappings" && <AdminUserMappingsPanel />}
+      {activeTab === "mappings" && (
+        <AdminUserMappingsPanel
+          initialUserId={inspectedUserId}
+          onOpenDatabase={(uid) => setTab("user-db", { userId: String(uid) })}
+        />
+      )}
 
       {/* TAB 5: SETTINGS & AI ENGINE SETUP */}
       {activeTab === "settings" && (

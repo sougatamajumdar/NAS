@@ -803,6 +803,14 @@ def scan_mapping_summary(mapping):
     except Exception:
         all_user_nodes = []
 
+    other_owner_file_norms = set()
+    try:
+        for gn in Node.objects.all():
+            if gn.owner_id != mapping.user_id and gn.type == "FILE" and gn.file_path and not gn.is_trashed:
+                other_owner_file_norms.add(_norm_path(gn.file_path))
+    except Exception:
+        other_owner_file_norms = set()
+
     tracked_active_file_norms = set()
     tracked_trashed_file_norms = set()
     tracked_folder_norms = set()
@@ -849,11 +857,15 @@ def scan_mapping_summary(mapping):
     untracked_bytes = 0
     untracked_count = 0
     trashed_on_disk_count = 0
+    other_owner_count = 0
     for f_norm, fsize in disk_files.items():
         if f_norm in tracked_active_file_norms:
             continue
         if f_norm in tracked_trashed_file_norms:
             trashed_on_disk_count += 1
+            continue
+        if f_norm in other_owner_file_norms:
+            other_owner_count += 1
             continue
         untracked_count += 1
         untracked_bytes += fsize
@@ -881,6 +893,7 @@ def scan_mapping_summary(mapping):
         "untracked_count": untracked_count,
         "untracked_folder_count": untracked_folder_count,
         "trashed_on_disk_count": trashed_on_disk_count,
+        "other_owner_count": other_owner_count,
         "has_untracked": untracked_count > 0 or untracked_folder_count > 0,
         "untracked_bytes": untracked_bytes,
         "missing_on_disk_count": len(orphaned_nodes),
@@ -1642,16 +1655,83 @@ def assign_hdd_path_to_user(
     raise ValueError(f"Unsupported mode: {mode}")
 
 
-def _reassign_node_recursive(node, new_owner_id, new_parent=None):
+def _reassign_node_recursive(node, new_owner_id, new_parent=None, is_root=False):
     node.owner_id = new_owner_id
-    if new_parent is not None or node.parent is None:
+    if is_root or new_parent is not None or node.parent is None:
         node.parent = new_parent
+    node.is_trashed = False
+    node.trashed_at = None
+    node.updated_at = datetime.utcnow()
     node.save()
+
+    # Explicitly sync MongoDB null parent for root nodes so parent=None queries match deterministically
+    if is_root and new_parent is None:
+        try:
+            Node.objects.filter(id=node.id).update(
+                set__owner_id=new_owner_id,
+                set__parent=None,
+                set__is_trashed=False,
+                set__trashed_at=None,
+            )
+        except Exception:
+            pass
+
     updated = 1
     if node.type == "FOLDER":
         for child in Node.objects.filter(parent=node):
-            updated += _reassign_node_recursive(child, new_owner_id, node)
+            updated += _reassign_node_recursive(child, new_owner_id, node, is_root=False)
     return updated
+
+
+def _rewrite_moved_paths_recursive(node, old_root, new_root, target_disk):
+    """Update DB file_path/disk for moved subtree when relocating physical data between vaults."""
+    if node.file_path and _is_path_within(node.file_path, old_root):
+        rel = os.path.relpath(os.path.abspath(node.file_path), os.path.abspath(old_root))
+        new_path = os.path.abspath(new_root) if rel in (".", "") else os.path.abspath(os.path.join(new_root, rel))
+        node.file_path = new_path
+        if target_disk:
+            node.disk = target_disk
+        node.save()
+    if node.type == "FOLDER":
+        for child in Node.objects.filter(parent=node):
+            _rewrite_moved_paths_recursive(child, old_root, new_root, target_disk)
+
+
+def repair_user_broken_parents(user_id):
+    """Auto-repair any active nodes whose parent pointer is missing, trashed, or owned by another user."""
+    uid = int(user_id)
+    try:
+        all_nodes = list(Node.objects.filter(owner_id=uid))
+    except Exception:
+        return 0
+
+    active_folder_ids = {
+        str(n.id) for n in all_nodes if n.type == "FOLDER" and not n.is_trashed
+    }
+    repaired = 0
+    for n in all_nodes:
+        if n.is_trashed:
+            continue
+        parent_id_str = None
+        broken = False
+        try:
+            if n.parent is not None:
+                parent_id_str = str(n.parent.id)
+                if parent_id_str not in active_folder_ids:
+                    broken = True
+        except Exception:
+            broken = True
+
+        if broken:
+            n.parent = None
+            n.updated_at = datetime.utcnow()
+            n.save()
+            try:
+                Node.objects.filter(id=n.id).update(set__parent=None)
+            except Exception:
+                pass
+            repaired += 1
+    return repaired
 
 
 def manipulate_mapping_data(action, **kwargs):
@@ -1660,6 +1740,7 @@ def manipulate_mapping_data(action, **kwargs):
         node_id = kwargs.get("node_id")
         target_user_id = kwargs.get("target_user_id")
         target_parent_id = kwargs.get("target_parent_id")
+        move_physical = bool(kwargs.get("move_physical", False))
         if not node_id or not target_user_id:
             raise ValueError("node_id and target_user_id are required")
 
@@ -1671,14 +1752,148 @@ def manipulate_mapping_data(action, **kwargs):
         old_uid = node.owner_id
         target_parent = None
         if target_parent_id:
-            target_parent = Node.objects.filter(id=target_parent_id, owner_id=target_uid, type="FOLDER").first()
+            target_parent = Node.objects.filter(
+                id=target_parent_id,
+                owner_id=target_uid,
+                type="FOLDER",
+                is_trashed=False,
+            ).first()
 
-        # Re-parent root of reassigned node cleanly so it appears in target user's drive
+        # Re-parent root of reassigned node cleanly so it appears in target user's Drive & Folder Tree
         node.parent = target_parent
-        count = _reassign_node_recursive(node, target_uid, target_parent)
+        count = _reassign_node_recursive(node, target_uid, target_parent, is_root=True)
+
+        moved_physical_path = None
+        if move_physical and node.file_path and os.path.exists(node.file_path):
+            target_mapping = (
+                UserStorageMapping.objects.filter(user_id=target_uid, is_primary=True).first()
+                or UserStorageMapping.objects.filter(user_id=target_uid).first()
+            )
+            if not target_mapping:
+                disk_for_map = node.disk or ensure_default_storage_disk()
+                if disk_for_map:
+                    target_mapping, _ = ensure_user_mapping_for_disk(
+                        target_uid, disk_for_map, is_primary=True
+                    )
+            if target_mapping and target_mapping.storage_path:
+                dest_root = os.path.abspath(target_mapping.storage_path)
+                os.makedirs(dest_root, exist_ok=True)
+                old_abs = os.path.abspath(node.file_path)
+                if not _is_path_within(old_abs, dest_root):
+                    base_name = os.path.basename(old_abs)
+                    dest_path = os.path.join(dest_root, base_name)
+                    counter = 1
+                    while os.path.exists(dest_path):
+                        stem, ext = os.path.splitext(base_name)
+                        dest_path = os.path.join(dest_root, f"{stem} ({counter}){ext}")
+                        counter += 1
+                    shutil.move(old_abs, dest_path)
+                    _rewrite_moved_paths_recursive(
+                        node,
+                        old_abs,
+                        dest_path,
+                        target_mapping.disk,
+                    )
+                    moved_physical_path = dest_path
+
         get_user_quota_info(old_uid)
         get_user_quota_info(target_uid)
-        return {"reassigned_count": count, "old_owner_id": old_uid, "new_owner_id": target_uid}
+        return {
+            "reassigned_count": count,
+            "old_owner_id": old_uid,
+            "new_owner_id": target_uid,
+            "moved_physical_path": moved_physical_path,
+        }
+
+    elif action == "repair_user_tree":
+        user_id = kwargs.get("user_id")
+        if not user_id:
+            raise ValueError("user_id is required")
+        repaired = repair_user_broken_parents(int(user_id))
+        get_user_quota_info(int(user_id))
+        return {"user_id": int(user_id), "repaired_count": repaired}
+
+    elif action == "move_node":
+        node_id = kwargs.get("node_id")
+        target_parent_id = kwargs.get("target_parent_id")
+        node = Node.objects.filter(id=node_id).first()
+        if not node:
+            raise ValueError("Node not found")
+
+        new_parent = None
+        if target_parent_id and str(target_parent_id) not in ("", "root", "null", "None"):
+            new_parent = Node.objects.filter(
+                id=target_parent_id,
+                owner_id=node.owner_id,
+                type="FOLDER",
+                is_trashed=False,
+            ).first()
+            if not new_parent:
+                raise ValueError("Destination folder not found for user")
+            if str(new_parent.id) == str(node.id):
+                raise ValueError("Cannot move a folder into itself")
+            if node.type == "FOLDER" and is_descendant(node, new_parent):
+                raise ValueError("Cannot move a folder into its own descendant")
+
+        node.parent = new_parent
+        node.updated_at = datetime.utcnow()
+        node.save()
+        if new_parent is None:
+            try:
+                Node.objects.filter(id=node.id).update(set__parent=None)
+            except Exception:
+                pass
+        return {"node_id": str(node.id), "target_parent_id": str(new_parent.id) if new_parent else None}
+
+    elif action == "create_user_folder":
+        user_id = kwargs.get("user_id")
+        name = (kwargs.get("name") or "").strip()
+        target_parent_id = kwargs.get("target_parent_id")
+        if not user_id or not name:
+            raise ValueError("user_id and folder name are required")
+        uid = int(user_id)
+        parent = None
+        if target_parent_id and str(target_parent_id) not in ("", "root", "null", "None"):
+            parent = Node.objects.filter(
+                id=target_parent_id,
+                owner_id=uid,
+                type="FOLDER",
+                is_trashed=False,
+            ).first()
+        disk = ensure_default_storage_disk()
+        folder, created, _ = _get_or_create_folder_node(uid, parent, name, disk)
+        return {"folder_id": str(folder.id), "name": folder.name, "created": created}
+
+    elif action == "create_hdd_subfolder":
+        mapping_id = kwargs.get("mapping_id")
+        subpath = (kwargs.get("subpath") or "").strip().strip("/\\")
+        name = (kwargs.get("name") or "").strip().strip("/\\")
+        if not mapping_id or not name:
+            raise ValueError("mapping_id and folder name are required")
+        mapping = UserStorageMapping.objects.filter(id=mapping_id).first()
+        if not mapping:
+            raise ValueError("Storage mapping not found")
+        base_dir = os.path.abspath(os.path.join(mapping.storage_path, subpath)) if subpath else os.path.abspath(mapping.storage_path)
+        new_dir = os.path.abspath(os.path.join(base_dir, name))
+        if not _is_path_within(new_dir, mapping.storage_path):
+            raise ValueError("Invalid folder name or traversal path")
+        os.makedirs(new_dir, exist_ok=True)
+        rel_new = os.path.relpath(new_dir, os.path.abspath(mapping.storage_path)).replace("\\", "/")
+        sync_res = sync_mapping_to_user_db(mapping, relative_paths=[rel_new], auto_tag=False)
+        return {"created_path": new_dir, "relative_path": rel_new, "sync": sync_res}
+
+    elif action == "rename_node":
+        node_id = kwargs.get("node_id")
+        new_name = (kwargs.get("new_name") or "").strip()
+        if not node_id or not new_name:
+            raise ValueError("node_id and new_name are required")
+        node = Node.objects.filter(id=node_id).first()
+        if not node:
+            raise ValueError("Node not found")
+        node.name = new_name
+        node.updated_at = datetime.utcnow()
+        node.save()
+        return {"node_id": str(node.id), "name": node.name}
 
     elif action == "remove_orphan_node":
         node_id = kwargs.get("node_id")
@@ -1785,19 +2000,37 @@ def get_admin_user_database_overview(
     all_nodes = list(Node.objects.filter(owner_id=uid))
 
     nodes_by_id = {str(n.id): n for n in all_nodes}
+    active_folder_ids = {str(n.id) for n in all_nodes if n.type == "FOLDER" and not n.is_trashed}
+
+    def _safe_parent_id(node_obj):
+        try:
+            p = node_obj.parent
+            return str(p.id) if p is not None else None
+        except Exception:
+            return "__broken__"
+
+    def _has_unlinked_parent(node_obj):
+        if node_obj.is_trashed:
+            return False
+        pid = _safe_parent_id(node_obj)
+        return pid is not None and pid not in active_folder_ids
 
     def _build_folder_path(node_obj):
         parts = []
         seen = set()
-        cur = node_obj.parent
-        while cur is not None:
-            cid = str(cur.id)
-            if cid in seen:
+        pid = _safe_parent_id(node_obj)
+        if pid is None:
+            return "/"
+        if pid not in nodes_by_id:
+            return "/ (Unlinked Parent)"
+        cur_id = pid
+        while cur_id is not None:
+            if cur_id in seen or cur_id not in nodes_by_id:
                 break
-            seen.add(cid)
-            resolved = nodes_by_id.get(cid, cur)
+            seen.add(cur_id)
+            resolved = nodes_by_id[cur_id]
             parts.append(resolved.name)
-            cur = resolved.parent
+            cur_id = _safe_parent_id(resolved)
         parts.reverse()
         return "/" + "/".join(parts) if parts else "/"
 
@@ -1810,8 +2043,11 @@ def get_admin_user_database_overview(
     trashed_bytes = 0
     starred_count = 0
     orphaned_files = 0
+    unlinked_parent_count = 0
 
     for n in all_nodes:
+        if _has_unlinked_parent(n):
+            unlinked_parent_count += 1
         if n.is_starred and not n.is_trashed:
             starred_count += 1
         if n.type == "FILE":
@@ -1851,7 +2087,8 @@ def get_admin_user_database_overview(
                     break
                 seen.add(wid)
                 trail.append({"id": wid, "name": walker.name})
-                walker = nodes_by_id.get(str(walker.parent.id)) if walker.parent else None
+                w_pid = _safe_parent_id(walker)
+                walker = nodes_by_id.get(w_pid) if w_pid else None
             trail.reverse()
             breadcrumbs = trail
 
@@ -1860,14 +2097,15 @@ def get_admin_user_database_overview(
 
     matched = []
     for n in all_nodes:
+        n_parent_id = _safe_parent_id(n)
         # Filter by view mode first
         if view_mode == "tree" and filt not in ("trash", "orphans", "starred") and not q:
-            n_parent_id = str(n.parent.id) if n.parent else None
             if target_parent_id:
                 if n_parent_id != target_parent_id:
                     continue
             else:
-                if n_parent_id is not None:
+                # Root level shows true root nodes PLUS any stranded/unlinked-parent active items
+                if n_parent_id is not None and n_parent_id in active_folder_ids:
                     continue
 
         if filt == "trash":
@@ -1886,7 +2124,6 @@ def get_admin_user_database_overview(
             if n.type != "FOLDER" or n.is_trashed:
                 continue
         else:
-            # 'all' shows active items in tree mode, or all items unless specifically viewing trash
             if view_mode == "tree" and n.is_trashed:
                 continue
 
@@ -1903,7 +2140,7 @@ def get_admin_user_database_overview(
 
         matched.append(n)
 
-    # Folders first, then newest/alphabetical
+    # Folders first, then alphabetical
     matched.sort(
         key=lambda x: (
             0 if x.type == "FOLDER" else 1,
@@ -1926,13 +2163,15 @@ def get_admin_user_database_overview(
             if n.type == "FILE"
             else (bool(n.file_path and os.path.exists(n.file_path)) if n.file_path else True)
         )
+        p_id = _safe_parent_id(n)
         serialized_nodes.append({
             "id": str(n.id),
             "name": n.name,
             "type": n.type,
             "size": n.size or 0,
             "mime_type": "folder" if n.type == "FOLDER" else (get_mime_type(n.name) or "application/octet-stream"),
-            "parent_id": str(n.parent.id) if n.parent else None,
+            "parent_id": None if p_id == "__broken__" else p_id,
+            "unlinked_parent": _has_unlinked_parent(n),
             "folder_path": _build_folder_path(n),
             "disk_id": str(n.disk.id) if n.disk else None,
             "disk_name": n.disk.name if n.disk else None,
@@ -1950,6 +2189,19 @@ def get_admin_user_database_overview(
             "updated_at": n.updated_at,
         })
 
+    available_folders = sorted(
+        [
+            {
+                "id": str(n.id),
+                "name": n.name,
+                "folder_path": f"{_build_folder_path(n).rstrip('/')}/{n.name}" if _build_folder_path(n) != "/" else f"/{n.name}",
+            }
+            for n in all_nodes
+            if n.type == "FOLDER" and not n.is_trashed
+        ],
+        key=lambda f: f["folder_path"].lower(),
+    )
+
     return {
         "stats": {
             "active_files": active_files,
@@ -1960,10 +2212,12 @@ def get_admin_user_database_overview(
             "trashed_bytes": trashed_bytes,
             "starred_count": starred_count,
             "orphaned_files": orphaned_files,
+            "unlinked_parent_count": unlinked_parent_count,
             "total_nodes": len(all_nodes),
         },
         "breadcrumbs": breadcrumbs,
         "current_folder": current_folder,
+        "folders": available_folders,
         "nodes": serialized_nodes,
         "pagination": {
             "page": page,

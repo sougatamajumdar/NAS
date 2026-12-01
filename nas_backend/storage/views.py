@@ -109,6 +109,7 @@ from .services import (
     is_disk_empty,
     manipulate_mapping_data,
     refresh_disk_usage,
+    repair_user_broken_parents,
     resolve_unique_filename,
     restore_node_recursive,
     scan_mapping_summary,
@@ -219,6 +220,10 @@ class NodeView(BaseAPIView):
                     parent_not_found = True
             else:
                 query["parent"] = None
+                try:
+                    repair_user_broken_parents(request.user.id)
+                except Exception:
+                    pass
 
         nodes = Node.objects.filter(**query).order_by("-type", "-created_at")
         paginator = StandardResultsPagination()
@@ -2839,6 +2844,11 @@ class AdminMappingManipulateView(BaseAPIView):
                 node_id=request.data.get("node_id"),
                 target_user_id=request.data.get("target_user_id"),
                 target_parent_id=request.data.get("target_parent_id"),
+                move_physical=bool(request.data.get("move_physical", False)),
+                mapping_id=request.data.get("mapping_id"),
+                subpath=request.data.get("subpath"),
+                name=request.data.get("name"),
+                new_name=request.data.get("new_name"),
                 path=request.data.get("path"),
                 user_id=request.data.get("user_id"),
                 disk_id=request.data.get("disk_id"),

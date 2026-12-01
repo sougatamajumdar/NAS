@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo } from "react"
 import {
   Database,
   FolderOpen,
+  FolderPlus,
   File as FileIcon,
   Search,
   RefreshCw,
@@ -22,6 +23,9 @@ import {
   List,
   X,
   User as UserIcon,
+  Wrench,
+  Pencil,
+  FolderSync,
 } from "lucide-react"
 import { Card } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -41,7 +45,7 @@ const FILTER_OPTIONS = [
   { id: "orphans", label: "Missing on HDD" },
 ]
 
-export default function AdminUserDatabasePanel({ initialUserId = null }) {
+export default function AdminUserDatabasePanel({ initialUserId = null, onOpenMappings = null }) {
   const {
     users,
     userQuotas,
@@ -64,7 +68,12 @@ export default function AdminUserDatabasePanel({ initialUserId = null }) {
 
   const [copiedPath, setCopiedPath] = useState(null)
   const [busyNodeId, setBusyNodeId] = useState(null)
+  const [repairingTree, setRepairingTree] = useState(false)
   const [transferTargets, setTransferTargets] = useState({})
+  const [moveFolderTargets, setMoveFolderTargets] = useState({})
+  const [movePhysicalOnTransfer, setMovePhysicalOnTransfer] = useState(true)
+  const [newFolderName, setNewFolderName] = useState("")
+  const [creatingFolder, setCreatingFolder] = useState(false)
   const [inspectedNode, setInspectedNode] = useState(null)
 
   useEffect(() => {
@@ -144,13 +153,68 @@ export default function AdminUserDatabasePanel({ initialUserId = null }) {
     }
   }
 
+  const handleRepairTree = async () => {
+    if (!activeUser?.id) return
+    setRepairingTree(true)
+    try {
+      const res = await manipulateMapping({
+        action: "repair_user_tree",
+        user_id: activeUser.id,
+      })
+      if (res.success) {
+        const count = res.data?.result?.repaired_count ?? 0
+        toast.success(
+          count > 0
+            ? `Repaired ${count} unlinked items to Drive Root`
+            : "All Drive folder links are already healthy"
+        )
+        setParentId(null)
+        reloadCurrent()
+      }
+    } finally {
+      setRepairingTree(false)
+    }
+  }
+
+  const handleCreateDriveFolder = async (e) => {
+    e.preventDefault()
+    if (!activeUser?.id || !newFolderName.trim()) return
+    setCreatingFolder(true)
+    try {
+      const res = await manipulateMapping({
+        action: "create_user_folder",
+        user_id: activeUser.id,
+        name: newFolderName.trim(),
+        target_parent_id: viewMode === "tree" ? parentId : null,
+      })
+      if (res.success) {
+        setNewFolderName("")
+        reloadCurrent()
+      }
+    } finally {
+      setCreatingFolder(false)
+    }
+  }
+
+  const handleRenameNode = async (node) => {
+    const proposed = window.prompt(`Rename '${node.name}' to:`, node.name)
+    if (!proposed || !proposed.trim() || proposed.trim() === node.name) return
+    await handleAction(node.id, { action: "rename_node", new_name: proposed.trim() })
+  }
+
   const dbUser = userDatabaseData?.user || activeUser
   const stats = userDatabaseData?.stats || {}
   const quota = userDatabaseData?.quota || (activeUser ? userQuotas[activeUser.id] : null)
   const mappings = userDatabaseData?.mappings || []
   const breadcrumbs = userDatabaseData?.breadcrumbs || []
+  const availableFolders = userDatabaseData?.folders || []
   const nodes = userDatabaseData?.nodes || []
-  const pagination = userDatabaseData?.pagination || { page: 1, total_pages: 1, total_items: nodes.length, page_size: 100 }
+  const pagination = userDatabaseData?.pagination || {
+    page: 1,
+    total_pages: 1,
+    total_items: nodes.length,
+    page_size: 100,
+  }
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-[320px_1fr] gap-6 items-start">
@@ -221,7 +285,9 @@ export default function AdminUserDatabasePanel({ initialUserId = null }) {
                   {q && (
                     <div className="text-[10px] text-muted-foreground flex items-center justify-between pt-1">
                       <span>{formatBytes(q.used_bytes)} used</span>
-                      <span>{q.usage_percentage ?? 0}% of {formatBytes(q.max_bytes)}</span>
+                      <span>
+                        {q.usage_percentage ?? 0}% of {formatBytes(q.max_bytes)}
+                      </span>
                     </div>
                   )}
                 </button>
@@ -263,16 +329,46 @@ export default function AdminUserDatabasePanel({ initialUserId = null }) {
                   </p>
                 </div>
 
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={userDatabaseLoading}
-                  onClick={reloadCurrent}
-                  className="glass border-white/10 text-xs shrink-0"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${userDatabaseLoading ? "animate-spin" : ""}`} />
-                  Refresh DB
-                </Button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {onOpenMappings && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => onOpenMappings(activeUser.id)}
+                      className="glass border-white/10 text-xs"
+                    >
+                      <FolderSync className="h-3.5 w-3.5 mr-1.5" />
+                      User Maps &amp; Sync
+                    </Button>
+                  )}
+
+                  <Button
+                    size="sm"
+                    variant={(stats.unlinked_parent_count ?? 0) > 0 ? "default" : "outline"}
+                    disabled={repairingTree}
+                    onClick={handleRepairTree}
+                    className="text-xs glass border-white/10"
+                    title="Repair any unlinked or orphaned parent pointers so all files show in Folder Tree & User Drive"
+                  >
+                    <Wrench className={`h-3.5 w-3.5 mr-1.5 ${repairingTree ? "animate-spin" : ""}`} />
+                    {(stats.unlinked_parent_count ?? 0) > 0
+                      ? `Repair Tree Links (${stats.unlinked_parent_count})`
+                      : "Verify Tree Links"}
+                  </Button>
+
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={userDatabaseLoading}
+                    onClick={reloadCurrent}
+                    className="glass border-white/10 text-xs"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 mr-1.5 ${userDatabaseLoading ? "animate-spin" : ""}`}
+                    />
+                    Refresh
+                  </Button>
+                </div>
               </div>
 
               {/* STATS GRID */}
@@ -280,7 +376,10 @@ export default function AdminUserDatabasePanel({ initialUserId = null }) {
                 <div className="p-3 rounded-2xl bg-white/[0.03] border border-white/10">
                   <p className="text-[11px] text-muted-foreground">Active Files</p>
                   <p className="font-bold text-sm mt-0.5">
-                    {stats.active_files ?? 0} <span className="font-normal text-muted-foreground">({formatBytes(stats.active_bytes ?? 0)})</span>
+                    {stats.active_files ?? 0}{" "}
+                    <span className="font-normal text-muted-foreground">
+                      ({formatBytes(stats.active_bytes ?? 0)})
+                    </span>
                   </p>
                 </div>
                 <div className="p-3 rounded-2xl bg-white/[0.03] border border-white/10">
@@ -291,7 +390,9 @@ export default function AdminUserDatabasePanel({ initialUserId = null }) {
                   <p className="text-[11px] text-muted-foreground">Recycle Bin</p>
                   <p className="font-bold text-sm mt-0.5 text-amber-300">
                     {(stats.trashed_files ?? 0) + (stats.trashed_folders ?? 0)}{" "}
-                    <span className="font-normal text-muted-foreground">({formatBytes(stats.trashed_bytes ?? 0)})</span>
+                    <span className="font-normal text-muted-foreground">
+                      ({formatBytes(stats.trashed_bytes ?? 0)})
+                    </span>
                   </p>
                 </div>
                 <div className="p-3 rounded-2xl bg-white/[0.03] border border-white/10">
@@ -300,7 +401,11 @@ export default function AdminUserDatabasePanel({ initialUserId = null }) {
                 </div>
                 <div className="p-3 rounded-2xl bg-white/[0.03] border border-white/10">
                   <p className="text-[11px] text-muted-foreground">Orphaned DB</p>
-                  <p className={`font-bold text-sm mt-0.5 ${(stats.orphaned_files ?? 0) > 0 ? "text-red-400" : ""}`}>
+                  <p
+                    className={`font-bold text-sm mt-0.5 ${
+                      (stats.orphaned_files ?? 0) > 0 ? "text-red-400" : ""
+                    }`}
+                  >
                     {stats.orphaned_files ?? 0}
                   </p>
                 </div>
@@ -414,40 +519,75 @@ export default function AdminUserDatabasePanel({ initialUserId = null }) {
                 </div>
               </div>
 
-              {/* BREADCRUMBS IN TREE MODE */}
-              {viewMode === "tree" && !["trash", "orphans", "starred"].includes(filterBy) && !searchQuery.trim() && (
-                <div className="flex items-center gap-1 flex-wrap text-xs">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setParentId(null)
-                      setPage(1)
-                    }}
-                    className={`px-2.5 py-1 rounded-lg font-medium ${
-                      !parentId ? "bg-primary/20 text-primary" : "bg-white/5 hover:bg-white/10"
-                    }`}
+              {/* TRANSFER POLICY + QUICK CREATE DRIVE FOLDER */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-3.5 py-2.5 rounded-2xl bg-white/[0.03] border border-white/10 text-xs">
+                <label className="flex items-center gap-2 text-muted-foreground cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={movePhysicalOnTransfer}
+                    onChange={(e) => setMovePhysicalOnTransfer(e.target.checked)}
+                  />
+                  Relocate physical HDD file into destination user&apos;s mapped folder when transferring ownership
+                </label>
+
+                <form onSubmit={handleCreateDriveFolder} className="flex items-center gap-1.5 shrink-0">
+                  <Input
+                    value={newFolderName}
+                    onChange={(e) => setNewFolderName(e.target.value)}
+                    placeholder="New Drive folder..."
+                    className="h-8 w-40 glass bg-white/5 border-white/10 text-xs"
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="outline"
+                    disabled={!newFolderName.trim() || creatingFolder}
+                    className="h-8 px-2.5 text-xs glass border-white/10"
                   >
-                    Drive Root
-                  </button>
-                  {breadcrumbs.map((bc) => (
-                    <div key={bc.id} className="flex items-center gap-1">
-                      <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setParentId(bc.id)
-                          setPage(1)
-                        }}
-                        className={`px-2.5 py-1 rounded-lg font-medium ${
-                          parentId === bc.id ? "bg-primary/20 text-primary" : "bg-white/5 hover:bg-white/10"
-                        }`}
-                      >
-                        {bc.name}
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
+                    <FolderPlus className="h-3.5 w-3.5 mr-1" />
+                    Add Folder
+                  </Button>
+                </form>
+              </div>
+
+              {/* BREADCRUMBS IN TREE MODE */}
+              {viewMode === "tree" &&
+                !["trash", "orphans", "starred"].includes(filterBy) &&
+                !searchQuery.trim() && (
+                  <div className="flex items-center gap-1 flex-wrap text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setParentId(null)
+                        setPage(1)
+                      }}
+                      className={`px-2.5 py-1 rounded-lg font-medium ${
+                        !parentId ? "bg-primary/20 text-primary" : "bg-white/5 hover:bg-white/10"
+                      }`}
+                    >
+                      Drive Root
+                    </button>
+                    {breadcrumbs.map((bc) => (
+                      <div key={bc.id} className="flex items-center gap-1">
+                        <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setParentId(bc.id)
+                            setPage(1)
+                          }}
+                          className={`px-2.5 py-1 rounded-lg font-medium ${
+                            parentId === bc.id
+                              ? "bg-primary/20 text-primary"
+                              : "bg-white/5 hover:bg-white/10"
+                          }`}
+                        >
+                          {bc.name}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
               {/* RECORDS LIST */}
               {userDatabaseLoading ? (
@@ -466,201 +606,286 @@ export default function AdminUserDatabasePanel({ initialUserId = null }) {
                     return (
                       <div
                         key={n.id}
-                        className="p-3.5 rounded-2xl border border-white/10 bg-white/[0.02] flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
+                        className="p-3.5 rounded-2xl border border-white/10 bg-white/[0.02] flex flex-col gap-3 text-xs"
                       >
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            {n.type === "FOLDER" ? (
-                              <FolderOpen className="h-4 w-4 text-amber-400 shrink-0" />
-                            ) : (
-                              <FileIcon className="h-4 w-4 text-primary shrink-0" />
-                            )}
+                        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              {n.type === "FOLDER" ? (
+                                <FolderOpen className="h-4 w-4 text-amber-400 shrink-0" />
+                              ) : (
+                                <FileIcon className="h-4 w-4 text-primary shrink-0" />
+                              )}
 
-                            {n.type === "FOLDER" && !n.is_trashed ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setViewMode("tree")
-                                  setFilterBy("all")
-                                  setSearchQuery("")
-                                  setParentId(n.id)
-                                  setPage(1)
-                                }}
-                                className="font-semibold hover:underline text-left truncate"
-                              >
-                                {n.name}
-                              </button>
-                            ) : (
-                              <span className="font-semibold truncate">{n.name}</span>
-                            )}
+                              {n.type === "FOLDER" && !n.is_trashed ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setViewMode("tree")
+                                    setFilterBy("all")
+                                    setSearchQuery("")
+                                    setParentId(n.id)
+                                    setPage(1)
+                                  }}
+                                  className="font-semibold hover:underline text-left truncate"
+                                >
+                                  {n.name}
+                                </button>
+                              ) : (
+                                <span className="font-semibold truncate">{n.name}</span>
+                              )}
 
-                            <span className="text-[10px] px-2 py-0.5 rounded-md bg-white/5 text-muted-foreground font-mono">
-                              {n.folder_path}
-                            </span>
-
-                            {n.disk_name && (
-                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-muted-foreground">
-                                {n.disk_name}
+                              <span className="text-[10px] px-2 py-0.5 rounded-md bg-white/5 text-muted-foreground font-mono">
+                                {n.folder_path}
                               </span>
+
+                              {n.unlinked_parent && (
+                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                                  Relocated to Root
+                                </span>
+                              )}
+
+                              {n.disk_name && (
+                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-muted-foreground">
+                                  {n.disk_name}
+                                </span>
+                              )}
+
+                              {n.is_starred && (
+                                <Star className="h-3.5 w-3.5 text-amber-400 fill-amber-400 shrink-0" />
+                              )}
+
+                              {n.is_trashed && (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-500/20 text-amber-300">
+                                  In Trash
+                                </span>
+                              )}
+
+                              {!n.exists_on_disk && n.type === "FILE" && (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] bg-red-500/20 text-red-300 flex items-center gap-1">
+                                  <AlertTriangle className="h-3 w-3" />
+                                  Missing on HDD
+                                </span>
+                              )}
+                            </div>
+
+                            <p className="text-[11px] font-mono text-muted-foreground break-all">
+                              {n.file_path || "Virtual Folder (MongoDB node)"} •{" "}
+                              {n.type === "FILE" ? formatBytes(n.size) : "Folder"}
+                            </p>
+
+                            {(n.tags?.length > 0 || n.ai_tags?.length > 0) && (
+                              <div className="flex flex-wrap gap-1 pt-0.5">
+                                {[...new Set([...(n.tags || []), ...(n.ai_tags || [])])]
+                                  .slice(0, 6)
+                                  .map((tag) => (
+                                    <span
+                                      key={tag}
+                                      className="px-1.5 py-0.5 rounded bg-primary/10 text-primary text-[10px]"
+                                    >
+                                      #{tag}
+                                    </span>
+                                  ))}
+                              </div>
                             )}
 
-                            {n.is_starred && (
-                              <Star className="h-3.5 w-3.5 text-amber-400 fill-amber-400 shrink-0" />
-                            )}
-
-                            {n.is_trashed && (
-                              <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-500/20 text-amber-300">
-                                In Trash
-                              </span>
-                            )}
-
-                            {!n.exists_on_disk && n.type === "FILE" && (
-                              <span className="px-2 py-0.5 rounded-full text-[10px] bg-red-500/20 text-red-300 flex items-center gap-1">
-                                <AlertTriangle className="h-3 w-3" />
-                                Missing on HDD
-                              </span>
+                            {n.ai_summary && (
+                              <p className="text-[11px] text-muted-foreground line-clamp-1">
+                                <Sparkles className="h-3 w-3 inline mr-1 text-primary" />
+                                {n.ai_summary}
+                              </p>
                             )}
                           </div>
 
-                          <p className="text-[11px] font-mono text-muted-foreground break-all">
-                            {n.file_path || "Virtual Folder (MongoDB node)"} •{" "}
-                            {n.type === "FILE" ? formatBytes(n.size) : "Folder"}
-                          </p>
+                          {/* PRIMARY ROW ACTIONS */}
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setInspectedNode(n)}
+                              className="h-8 px-2.5 text-[11px] glass border-white/10"
+                              title="Inspect full DB record & preview"
+                            >
+                              <Eye className="h-3.5 w-3.5 mr-1" />
+                              Inspect
+                            </Button>
 
-                          {(n.tags?.length > 0 || n.ai_tags?.length > 0) && (
-                            <div className="flex flex-wrap gap-1 pt-0.5">
-                              {[...new Set([...(n.tags || []), ...(n.ai_tags || [])])]
-                                .slice(0, 6)
-                                .map((tag) => (
-                                  <span
-                                    key={tag}
-                                    className="px-1.5 py-0.5 rounded bg-primary/10 text-primary text-[10px]"
-                                  >
-                                    #{tag}
-                                  </span>
-                                ))}
-                            </div>
-                          )}
+                            {n.type === "FILE" && n.exists_on_disk && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => downloadAdminUserFile(activeUser.id, n)}
+                                className="h-8 px-2.5 text-[11px] glass border-white/10"
+                                title="Download file"
+                              >
+                                <Download className="h-3.5 w-3.5 mr-1" />
+                                Download
+                              </Button>
+                            )}
 
-                          {n.ai_summary && (
-                            <p className="text-[11px] text-muted-foreground line-clamp-1">
-                              <Sparkles className="h-3 w-3 inline mr-1 text-primary" />
-                              {n.ai_summary}
-                            </p>
-                          )}
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={isBusy}
+                              onClick={() => handleRenameNode(n)}
+                              className="h-8 px-2 text-[11px]"
+                              title="Rename record"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </Button>
+
+                            {n.is_trashed ? (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={isBusy}
+                                onClick={() => handleAction(n.id, { action: "restore_node" })}
+                                className="h-8 px-2 text-[11px] text-emerald-400 hover:bg-emerald-500/15"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5 mr-1" />
+                                Restore
+                              </Button>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={isBusy}
+                                onClick={() => handleAction(n.id, { action: "trash_node" })}
+                                className="h-8 px-2 text-[11px] text-amber-300 hover:bg-amber-500/15"
+                                title="Move to user's Trash"
+                              >
+                                Trash
+                              </Button>
+                            )}
+
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => {
+                                const label =
+                                  n.exists_on_disk && n.type === "FILE"
+                                    ? `Permanently delete '${n.name}' from both DB and HDD?`
+                                    : `Permanently remove '${n.name}' from ${activeUser.username}'s database?`
+                                if (!window.confirm(label)) return
+                                handleAction(n.id, {
+                                  action:
+                                    !n.exists_on_disk && n.type === "FILE"
+                                      ? "remove_orphan_node"
+                                      : "delete_node_permanent",
+                                })
+                              }}
+                              className="h-8 w-8 rounded-lg bg-red-500/15 text-red-400 hover:bg-red-500/25 flex items-center justify-center"
+                              title="Delete permanently"
+                            >
+                              {isBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </div>
                         </div>
 
-                        {/* ROW ACTIONS */}
-                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => setInspectedNode(n)}
-                            className="h-8 px-2.5 text-[11px] glass border-white/10"
-                            title="Inspect full DB record"
-                          >
-                            <Eye className="h-3.5 w-3.5 mr-1" />
-                            Inspect
-                          </Button>
-
-                          {n.type === "FILE" && n.exists_on_disk && (
+                        {/* MOVE FOLDER & TRANSFER OWNER BAR */}
+                        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/5">
+                          {n.unlinked_parent && (
                             <Button
                               size="sm"
-                              variant="outline"
-                              onClick={() => downloadAdminUserFile(activeUser.id, n)}
-                              className="h-8 px-2.5 text-[11px] glass border-white/10"
-                              title="Download file"
-                            >
-                              <Download className="h-3.5 w-3.5 mr-1" />
-                              Download
-                            </Button>
-                          )}
-
-                          <select
-                            value={transferTargets[n.id] || ""}
-                            onChange={(e) =>
-                              setTransferTargets((prev) => ({
-                                ...prev,
-                                [n.id]: e.target.value,
-                              }))
-                            }
-                            className="h-8 rounded-lg bg-background border border-white/15 px-2 text-[11px] outline-none"
-                          >
-                            <option value="">Transfer to...</option>
-                            {users
-                              .filter((u) => u.id !== activeUser.id)
-                              .map((u) => (
-                                <option key={u.id} value={u.id}>
-                                  {u.username}
-                                </option>
-                              ))}
-                          </select>
-
-                          {transferTargets[n.id] && (
-                            <Button
-                              size="sm"
-                              variant="outline"
                               disabled={isBusy}
                               onClick={() =>
                                 handleAction(n.id, {
-                                  action: "reassign_owner",
-                                  target_user_id: Number(transferTargets[n.id]),
+                                  action: "move_node",
+                                  target_parent_id: null,
                                 })
                               }
-                              className="h-8 px-2 text-[11px] glass border-white/10"
+                              className="h-7 px-2.5 text-[11px]"
                             >
-                              <ArrowRightLeft className="h-3 w-3 mr-1" />
-                              Move
+                              Pin to Drive Root
                             </Button>
                           )}
 
-                          {n.is_trashed ? (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              disabled={isBusy}
-                              onClick={() => handleAction(n.id, { action: "restore_node" })}
-                              className="h-8 px-2 text-[11px] text-emerald-400 hover:bg-emerald-500/15"
+                          <div className="flex items-center gap-1.5">
+                            <select
+                              value={moveFolderTargets[n.id] ?? ""}
+                              onChange={(e) =>
+                                setMoveFolderTargets((prev) => ({
+                                  ...prev,
+                                  [n.id]: e.target.value,
+                                }))
+                              }
+                              className="h-7 rounded-lg bg-background border border-white/15 px-2 text-[11px] outline-none"
                             >
-                              <RotateCcw className="h-3.5 w-3.5 mr-1" />
-                              Restore
-                            </Button>
-                          ) : (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              disabled={isBusy}
-                              onClick={() => handleAction(n.id, { action: "trash_node" })}
-                              className="h-8 px-2 text-[11px] text-amber-300 hover:bg-amber-500/15"
-                              title="Move to user's Trash"
-                            >
-                              Trash
-                            </Button>
-                          )}
-
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => {
-                              const label = n.exists_on_disk && n.type === "FILE"
-                                ? `Permanently delete '${n.name}' from both DB and HDD?`
-                                : `Permanently remove '${n.name}' from ${activeUser.username}'s database?`
-                              if (!window.confirm(label)) return
-                              handleAction(n.id, {
-                                action: !n.exists_on_disk && n.type === "FILE"
-                                  ? "remove_orphan_node"
-                                  : "delete_node_permanent",
-                              })
-                            }}
-                            className="h-8 w-8 rounded-lg bg-red-500/15 text-red-400 hover:bg-red-500/25 flex items-center justify-center"
-                            title="Delete permanently"
-                          >
-                            {isBusy ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Trash2 className="h-3.5 w-3.5" />
+                              <option value="">Move inside user Drive...</option>
+                              <option value="__root__">/ (Drive Root)</option>
+                              {availableFolders
+                                .filter((f) => f.id !== n.id)
+                                .map((f) => (
+                                  <option key={f.id} value={f.id}>
+                                    {f.folder_path}
+                                  </option>
+                                ))}
+                            </select>
+                            {moveFolderTargets[n.id] && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  handleAction(n.id, {
+                                    action: "move_node",
+                                    target_parent_id:
+                                      moveFolderTargets[n.id] === "__root__"
+                                        ? null
+                                        : moveFolderTargets[n.id],
+                                  })
+                                }
+                                className="h-7 px-2 text-[11px] glass border-white/10"
+                              >
+                                Move Folder
+                              </Button>
                             )}
-                          </button>
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            <select
+                              value={transferTargets[n.id] || ""}
+                              onChange={(e) =>
+                                setTransferTargets((prev) => ({
+                                  ...prev,
+                                  [n.id]: e.target.value,
+                                }))
+                              }
+                              className="h-7 rounded-lg bg-background border border-white/15 px-2 text-[11px] outline-none"
+                            >
+                              <option value="">Transfer owner to...</option>
+                              {users
+                                .filter((u) => u.id !== activeUser.id)
+                                .map((u) => (
+                                  <option key={u.id} value={u.id}>
+                                    {u.username}
+                                  </option>
+                                ))}
+                            </select>
+
+                            {transferTargets[n.id] && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  handleAction(n.id, {
+                                    action: "reassign_owner",
+                                    target_user_id: Number(transferTargets[n.id]),
+                                    move_physical: movePhysicalOnTransfer,
+                                  })
+                                }
+                                className="h-7 px-2.5 text-[11px] glass border-white/10"
+                              >
+                                <ArrowRightLeft className="h-3 w-3 mr-1" />
+                                Reassign User
+                              </Button>
+                            )}
+                          </div>
                         </div>
                       </div>
                     )
@@ -680,14 +905,14 @@ export default function AdminUserDatabasePanel({ initialUserId = null }) {
         )}
       </div>
 
-      {/* FULL RECORD METADATA INSPECTOR MODAL */}
+      {/* FULL RECORD METADATA + INLINE PREVIEW INSPECTOR MODAL */}
       {inspectedNode && (
         <div
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
           onClick={() => setInspectedNode(null)}
         >
           <div
-            className="w-full max-w-2xl rounded-3xl glass border border-white/15 bg-background/95 p-6 space-y-4 max-h-[85vh] overflow-y-auto"
+            className="w-full max-w-2xl rounded-3xl glass border border-white/15 bg-background/95 p-6 space-y-4 max-h-[88vh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
@@ -705,6 +930,18 @@ export default function AdminUserDatabasePanel({ initialUserId = null }) {
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {inspectedNode.type === "FILE" &&
+              inspectedNode.exists_on_disk &&
+              inspectedNode.mime_type?.startsWith("image/") && (
+                <div className="rounded-2xl overflow-hidden border border-white/10 bg-black/30 flex justify-center">
+                  <img
+                    src={`/api/admin/user-database/${activeUser.id}/download/${inspectedNode.id}/?inline=1`}
+                    alt={inspectedNode.name}
+                    className="max-h-64 object-contain"
+                  />
+                </div>
+              )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <div className="p-3 rounded-2xl bg-white/5 border border-white/10">
