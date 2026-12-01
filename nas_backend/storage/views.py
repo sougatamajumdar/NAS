@@ -86,6 +86,7 @@ from .serializers import (
     UserQuotaSerializer,
 )
 from .services import (
+    assign_hdd_path_to_user,
     check_user_quota,
     cleanup_expired_trash,
     cleanup_old_uploads,
@@ -95,17 +96,23 @@ from .services import (
     delete_user_and_data,
     empty_user_trash,
     ensure_default_storage_disk,
+    ensure_user_mapping_for_disk,
+    get_admin_user_storage_map,
     get_available_disk,
     get_disk_health_info,
     get_real_system_disk_info,
     get_user_disk_status,
     get_user_quota_info,
+    inspect_directory_against_db,
     is_descendant,
     is_disk_empty,
+    manipulate_mapping_data,
     refresh_disk_usage,
     resolve_unique_filename,
     restore_node_recursive,
+    scan_mapping_summary,
     soft_delete_node_recursive,
+    sync_mapping_to_user_db,
 )
 from .utils.file import (
     generate_thumbnail,
@@ -2473,3 +2480,368 @@ class CSRFView(APIView):
 
     def get(self, request):
         return Response({"csrfToken": get_token(request)})
+
+
+# ========================================================
+# ADMIN USER <-> HDD MAPPING, DIRECT DISK BROWSER & DB SYNC
+# ========================================================
+
+class AdminUserMappingsView(BaseAPIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        user_id = request.query_params.get("user_id")
+        uid = int(user_id) if user_id and str(user_id).isdigit() else None
+        user_maps = get_admin_user_storage_map(user_id=uid)
+
+        disks = []
+        try:
+            for d in StorageDisk.objects.all():
+                disks.append({
+                    "id": str(d.id),
+                    "name": d.name,
+                    "mount_path": d.mount_path,
+                    "is_active": bool(d.is_active),
+                    "total_space": d.total_space,
+                    "nas_used_space": d.nas_used_space,
+                })
+        except Exception as e:
+            logger.warning(f"Error loading disks for user mapping view: {e}")
+
+        return self.success({
+            "user_mappings": user_maps,
+            "disks": disks,
+        })
+
+    def post(self, request):
+        user_id = request.data.get("user_id")
+        disk_id = request.data.get("disk_id")
+        custom_path = (request.data.get("custom_path") or "").strip()
+        is_primary = bool(request.data.get("is_primary", False))
+        auto_sync = bool(request.data.get("auto_sync", False))
+
+        if not user_id or not disk_id:
+            return self.error("user_id and disk_id are required", 400)
+
+        try:
+            user = User.objects.get(id=int(user_id))
+        except Exception:
+            return self.error("Target user not found", 404)
+
+        disk = StorageDisk.objects.filter(id=disk_id).first()
+        if not disk:
+            return self.error("Storage disk not found", 404)
+
+        resolved_custom = None
+        if custom_path:
+            if not os.path.isabs(custom_path):
+                resolved_custom = os.path.abspath(os.path.join(disk.mount_path, custom_path))
+            else:
+                resolved_custom = os.path.abspath(custom_path)
+            if os.path.commonpath([os.path.realpath(resolved_custom), os.path.realpath(disk.mount_path)]) != os.path.realpath(disk.mount_path):
+                # Allow mapping custom writable folder inside disk mount path or explicit subdirectory
+                # If path doesn't share prefix with selected disk, ensure parent exists & is writable
+                parent_probe = resolved_custom if os.path.exists(resolved_custom) else os.path.dirname(resolved_custom)
+                if not os.path.exists(parent_probe):
+                    return self.error("Custom path parent does not exist on host", 400)
+
+        try:
+            mapping, created = ensure_user_mapping_for_disk(
+                user.id,
+                disk,
+                custom_path=resolved_custom,
+                is_primary=is_primary,
+            )
+            sync_result = None
+            if auto_sync:
+                sync_result = sync_mapping_to_user_db(mapping, target_user_id=user.id)
+
+            summary = scan_mapping_summary(mapping)
+            log_activity(
+                request.user.id,
+                request.user.username,
+                "ADMIN_MAP_STORAGE",
+                mapping.id,
+                user.username,
+                {"disk": disk.name, "storage_path": mapping.storage_path, "created": created},
+            )
+            return self.success({
+                "created": created,
+                "mapping": summary,
+                "sync": sync_result,
+            }, status_code=201 if created else 200)
+        except Exception as e:
+            return self.error(str(e), 400)
+
+
+class AdminUserMappingDetailView(BaseAPIView):
+    permission_classes = [IsAdminUser]
+
+    def patch(self, request, mapping_id):
+        mapping = UserStorageMapping.objects.filter(id=mapping_id).first()
+        if not mapping:
+            return self.error("Storage mapping not found", 404)
+
+        if "is_primary" in request.data and bool(request.data.get("is_primary")):
+            UserStorageMapping.objects.filter(user_id=mapping.user_id, is_primary=True).update(set__is_primary=False)
+            mapping.is_primary = True
+
+        if request.data.get("storage_path"):
+            new_path = os.path.abspath(str(request.data["storage_path"]).strip())
+            os.makedirs(new_path, exist_ok=True)
+            mapping.storage_path = new_path
+
+        mapping.save()
+        return self.success({"mapping": scan_mapping_summary(mapping)})
+
+    def delete(self, request, mapping_id):
+        mapping = UserStorageMapping.objects.filter(id=mapping_id).first()
+        if not mapping:
+            return self.error("Storage mapping not found", 404)
+
+        delete_nodes = str(request.query_params.get("delete_nodes", "")).lower() in ("true", "1")
+        user_id = mapping.user_id
+        disk = mapping.disk
+        storage_path = mapping.storage_path
+
+        if delete_nodes and storage_path:
+            for node in list(Node.objects.filter(owner_id=user_id, disk=disk)):
+                if node.file_path and os.path.commonpath(
+                    [os.path.realpath(node.file_path), os.path.realpath(storage_path)]
+                ) == os.path.realpath(storage_path):
+                    Share.objects.filter(node=node).delete()
+                    PublicShare.objects.filter(node=node).delete()
+                    node.delete()
+
+        was_primary = mapping.is_primary
+        mapping.delete()
+
+        if was_primary:
+            next_map = UserStorageMapping.objects.filter(user_id=user_id).first()
+            if next_map:
+                next_map.is_primary = True
+                next_map.save()
+
+        get_user_quota_info(user_id)
+        if disk:
+            refresh_disk_usage(disk)
+
+        log_activity(request.user.id, request.user.username, "ADMIN_UNMAP_STORAGE", mapping_id, storage_path)
+        return self.success({"message": "Storage mapping removed", "unmapped_path": storage_path})
+
+
+class AdminMappingBrowseView(BaseAPIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, mapping_id):
+        mapping = UserStorageMapping.objects.filter(id=mapping_id).first()
+        if not mapping:
+            return self.error("Storage mapping not found", 404)
+
+        subpath = request.query_params.get("subpath", "")
+        try:
+            listing = inspect_directory_against_db(mapping.storage_path, subpath=subpath)
+        except ValueError as e:
+            return self.error(str(e), 400)
+
+        target_folders = []
+        try:
+            for f in Node.objects.filter(owner_id=mapping.user_id, type="FOLDER", is_trashed=False).order_by("name"):
+                target_folders.append({
+                    "id": str(f.id),
+                    "name": f.name,
+                    "parent_id": str(f.parent.id) if f.parent else None,
+                })
+        except Exception:
+            pass
+
+        return self.success({
+            "mapping": scan_mapping_summary(mapping),
+            "target_folders": target_folders,
+            **listing,
+        })
+
+
+class AdminDiskBrowseView(BaseAPIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        disk_id = request.query_params.get("disk_id")
+        subpath = request.query_params.get("subpath", "")
+        if not disk_id:
+            return self.error("disk_id query parameter is required", 400)
+
+        disk = StorageDisk.objects.filter(id=disk_id).first()
+        if not disk:
+            return self.error("Storage disk not found", 404)
+
+        try:
+            listing = inspect_directory_against_db(disk.mount_path, subpath=subpath)
+        except ValueError as e:
+            return self.error(str(e), 400)
+
+        return self.success({
+            "disk": {
+                "id": str(disk.id),
+                "name": disk.name,
+                "mount_path": disk.mount_path,
+            },
+            **listing,
+        })
+
+
+class AdminMappingSyncView(BaseAPIView):
+    permission_classes = [IsAdminUser]
+
+    def post(self, request, mapping_id):
+        mapping = UserStorageMapping.objects.filter(id=mapping_id).first()
+        if not mapping:
+            return self.error("Storage mapping not found", 404)
+
+        target_user_id = request.data.get("target_user_id") or mapping.user_id
+        relative_paths = request.data.get("relative_paths")
+        target_parent_id = request.data.get("target_parent_id") or None
+        prune_orphans = bool(request.data.get("prune_orphans", False))
+        auto_tag = bool(request.data.get("auto_tag", True))
+
+        try:
+            User.objects.get(id=int(target_user_id))
+        except Exception:
+            return self.error("Target user not found", 404)
+
+        try:
+            sync_res = sync_mapping_to_user_db(
+                mapping,
+                target_user_id=int(target_user_id),
+                relative_paths=relative_paths,
+                target_parent_id=target_parent_id,
+                prune_orphans=prune_orphans,
+                auto_tag=auto_tag,
+            )
+            log_activity(
+                request.user.id,
+                request.user.username,
+                "ADMIN_DISK_SYNC",
+                mapping.id,
+                mapping.storage_path,
+                sync_res,
+            )
+            return self.success({
+                "sync": sync_res,
+                "mapping": scan_mapping_summary(mapping),
+            })
+        except ValueError as e:
+            return self.error(str(e), 400)
+        except Exception as e:
+            return self.error(f"Disk sync failed: {str(e)}", 500)
+
+
+class AdminAssignHddPathView(BaseAPIView):
+    permission_classes = [IsAdminUser]
+
+    def post(self, request):
+        source_path = (request.data.get("source_path") or "").strip()
+        target_user_id = request.data.get("target_user_id")
+        mode = (request.data.get("mode") or "link_in_place").strip()
+        disk_id = request.data.get("disk_id") or None
+        target_parent_id = request.data.get("target_parent_id") or None
+        create_mapping = bool(request.data.get("create_mapping", True))
+
+        if not source_path or not target_user_id:
+            return self.error("source_path and target_user_id are required", 400)
+
+        try:
+            target_user = User.objects.get(id=int(target_user_id))
+        except Exception:
+            return self.error("Target user not found", 404)
+
+        try:
+            result = assign_hdd_path_to_user(
+                source_path=source_path,
+                target_user_id=target_user.id,
+                mode=mode,
+                disk_id=disk_id,
+                target_parent_id=target_parent_id,
+                create_mapping=create_mapping,
+            )
+            log_activity(
+                request.user.id,
+                request.user.username,
+                "ADMIN_ASSIGN_PATH",
+                target_user.id,
+                source_path,
+                {"mode": mode, **result},
+            )
+            return self.success({"result": result})
+        except ValueError as e:
+            return self.error(str(e), 400)
+        except Exception as e:
+            return self.error(f"Failed to assign path: {str(e)}", 500)
+
+
+class AdminMappingManipulateView(BaseAPIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        user_id = request.query_params.get("user_id")
+        if not user_id or not str(user_id).isdigit():
+            return self.error("Valid user_id query parameter is required", 400)
+
+        uid = int(user_id)
+        try:
+            q = (request.query_params.get("q") or "").strip().lower()
+            qs = Node.objects.filter(owner_id=uid).order_by("-created_at")
+            nodes = []
+            for n in qs:
+                if q and q not in (n.name or "").lower() and q not in (n.file_path or "").lower():
+                    continue
+                exists_on_disk = bool(n.file_path and os.path.exists(n.file_path)) if n.type == "FILE" else (
+                    bool(n.file_path and os.path.exists(n.file_path)) if n.file_path else True
+                )
+                nodes.append({
+                    "id": str(n.id),
+                    "name": n.name,
+                    "type": n.type,
+                    "size": n.size or 0,
+                    "disk_id": str(n.disk.id) if n.disk else None,
+                    "disk_name": n.disk.name if n.disk else None,
+                    "file_path": n.file_path,
+                    "parent_id": str(n.parent.id) if n.parent else None,
+                    "is_trashed": bool(n.is_trashed),
+                    "exists_on_disk": exists_on_disk,
+                    "created_at": n.created_at,
+                })
+                if len(nodes) >= 200:
+                    break
+        except Exception as e:
+            logger.warning(f"Error inspecting user DB nodes: {e}")
+            nodes = []
+
+        return self.success({"nodes": nodes})
+
+    def post(self, request):
+        action = (request.data.get("action") or "").strip()
+        if not action:
+            return self.error("action is required", 400)
+
+        try:
+            res = manipulate_mapping_data(
+                action,
+                node_id=request.data.get("node_id"),
+                target_user_id=request.data.get("target_user_id"),
+                target_parent_id=request.data.get("target_parent_id"),
+                path=request.data.get("path"),
+                user_id=request.data.get("user_id"),
+                disk_id=request.data.get("disk_id"),
+            )
+            log_activity(
+                request.user.id,
+                request.user.username,
+                "ADMIN_MANIPULATE_MAPPING",
+                details={"action": action, **res},
+            )
+            return self.success({"result": res})
+        except ValueError as e:
+            return self.error(str(e), 400)
+        except Exception as e:
+            return self.error(f"Operation failed: {str(e)}", 500)

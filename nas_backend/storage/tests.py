@@ -6,7 +6,7 @@ from django.test import TestCase, Client, override_settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.hashers import make_password
 from bson import ObjectId
-from storage.models import Node, StorageDisk, UserQuota, PublicShare, BackupRecord, UploadSession
+from storage.models import Node, StorageDisk, UserQuota, PublicShare, BackupRecord, UploadSession, UserStorageMapping
 from storage.services import (
     get_user_quota_info,
     check_user_quota,
@@ -933,3 +933,205 @@ class PriorityAddonsAndPolicyTests(TestCase):
         # 3. Invalid ObjectId returns 404 instead of 500
         real_bad = self.client.get("/api/preview/not-an-object-id/")
         self.assertEqual(real_bad.status_code, 404)
+
+
+class AdminUserStorageMappingTests(TestCase):
+    def setUp(self):
+        self.client = Client()
+        self.user = User.objects.create_user(
+            username="mapuser",
+            email="mapuser@example.com",
+            password="StrongPassword123!",
+        )
+        self.user2 = User.objects.create_user(
+            username="mapuser2",
+            email="mapuser2@example.com",
+            password="StrongPassword123!",
+        )
+        self.admin = User.objects.create_user(
+            username="mapadmin",
+            email="mapadmin@example.com",
+            password="AdminPassword123!",
+            is_staff=True,
+            is_superuser=True,
+        )
+
+    def test_admin_only_permissions_on_storage_mapping_endpoints(self):
+        self.client.force_login(self.user)
+        self.assertEqual(self.client.get("/api/admin/storage-mappings/").status_code, 403)
+        self.assertEqual(self.client.post("/api/admin/storage-mappings/", {}).status_code, 403)
+        res = self.client.post(
+            "/api/admin/storage-mappings/manipulate/",
+            data=json.dumps({"action": "recalculate_usage"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 403)
+
+    def test_scan_inspect_and_sync_direct_hdd_files_to_user_db(self):
+        from storage.services import (
+            scan_mapping_summary,
+            inspect_directory_against_db,
+            sync_mapping_to_user_db,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            user_dir = os.path.join(tmp_dir, "users", f"user_{self.user.id}", "storage_1")
+            sub_dir = os.path.join(user_dir, "Movies", "2026")
+            os.makedirs(sub_dir, exist_ok=True)
+            direct_file = os.path.join(sub_dir, "trailer.txt")
+            with open(direct_file, "w", encoding="utf-8") as f:
+                f.write("Direct HDD file copied via external drive")
+
+            disk_oid = ObjectId()
+            disk = StorageDisk(id=disk_oid, name="ExternalHDD", mount_path=tmp_dir, total_space=1000000, is_active=True)
+            mapping_oid = ObjectId()
+            mapping = UserStorageMapping(
+                id=mapping_oid,
+                user_id=self.user.id,
+                disk=disk,
+                storage_path=user_dir,
+                is_primary=True,
+            )
+
+            # In-memory DB store simulation
+            saved_nodes = []
+            node_mgr = MagicMock()
+            node_mgr.filter.side_effect = lambda **kw: _MockQuerySet(saved_nodes, kw)
+            node_mgr.all.side_effect = lambda: list(saved_nodes)
+
+            with patch.object(Node, "objects", node_mgr), \
+                 patch.object(Node, "save", new=lambda self_n, *a, **kw: _mock_save_node(saved_nodes, self_n)), \
+                 patch("storage.services.get_user_quota_info", return_value={"used_bytes": 41, "max_bytes": 1000}), \
+                 patch("storage.services.refresh_disk_usage", return_value=None):
+                summary = scan_mapping_summary(mapping)
+                self.assertEqual(summary["disk_file_count"], 1)
+                self.assertEqual(summary["db_file_count"], 0)
+                self.assertEqual(summary["untracked_count"], 1)
+
+                # Traversal blocked
+                with self.assertRaises(ValueError):
+                    inspect_directory_against_db(user_dir, subpath="../../etc")
+
+                listing = inspect_directory_against_db(user_dir, subpath="Movies/2026", owner_map={self.user.id: "mapuser"})
+                self.assertEqual(len(listing["entries"]), 1)
+                self.assertEqual(listing["entries"][0]["status"], "untracked")
+
+                sync_res = sync_mapping_to_user_db(mapping, auto_tag=False)
+                self.assertEqual(sync_res["folders_created"], 2)  # Movies + 2026
+                self.assertEqual(sync_res["files_indexed"], 1)
+
+                # Idempotent re-sync should skip existing
+                sync_res2 = sync_mapping_to_user_db(mapping, auto_tag=False)
+                self.assertEqual(sync_res2["files_indexed"], 0)
+                self.assertEqual(sync_res2["skipped_existing"], 1)
+
+                # Summary now shows synced in DB, 0 untracked
+                summary_after = scan_mapping_summary(mapping)
+                self.assertEqual(summary_after["db_file_count"], 1)
+                self.assertEqual(summary_after["untracked_count"], 0)
+                listing_after = inspect_directory_against_db(user_dir, subpath="Movies/2026", owner_map={self.user.id: "mapuser"})
+                self.assertEqual(listing_after["entries"][0]["status"], "synced")
+
+    def test_assign_path_and_manipulate_safety_guards(self):
+        from storage.services import assign_hdd_path_to_user, manipulate_mapping_data
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ext_folder = os.path.join(tmp_dir, "CameraRoll")
+            os.makedirs(ext_folder, exist_ok=True)
+            photo_path = os.path.join(ext_folder, "sunset.jpg")
+            with open(photo_path, "wb") as f:
+                f.write(b"\xff\xd8\xff\xe0MOCKJPEG")
+
+            disk = StorageDisk(id=ObjectId(), name="MediaHDD", mount_path=tmp_dir, total_space=1000000, is_active=True)
+            disk_mgr = MagicMock()
+            disk_mgr.all.return_value = [disk]
+            disk_mgr.filter.side_effect = lambda **kw: _MockQuerySet([disk], kw)
+
+            saved_nodes = []
+            node_mgr = MagicMock()
+            node_mgr.filter.side_effect = lambda **kw: _MockQuerySet(saved_nodes, kw)
+            node_mgr.all.side_effect = lambda: list(saved_nodes)
+
+            saved_mappings = []
+            map_mgr = MagicMock()
+            map_mgr.filter.side_effect = lambda **kw: _MockQuerySet(saved_mappings, kw)
+            map_mgr.all.return_value = saved_mappings
+
+            with patch.object(StorageDisk, "objects", disk_mgr), \
+                 patch.object(Node, "objects", node_mgr), \
+                 patch.object(Node, "save", new=lambda self_n, *a, **kw: _mock_save_node(saved_nodes, self_n)), \
+                 patch.object(UserStorageMapping, "objects", map_mgr), \
+                 patch.object(UserStorageMapping, "save", new=lambda self_m, *a, **kw: _mock_save_node(saved_mappings, self_m)), \
+                 patch("storage.services.get_user_quota_info", return_value={"used_bytes": 12, "max_bytes": 1000}), \
+                 patch("storage.services.refresh_disk_usage", return_value=None):
+                res = assign_hdd_path_to_user(
+                    source_path=ext_folder,
+                    target_user_id=self.user.id,
+                    mode="link_in_place",
+                    disk_id=str(disk.id),
+                )
+                self.assertEqual(res["files_indexed"], 1)
+                self.assertEqual(len(saved_mappings), 1)
+                self.assertEqual(saved_nodes[0].owner_id, self.user.id)
+
+                # Reassign node ownership to user2
+                reassigned = manipulate_mapping_data(
+                    "reassign_owner",
+                    node_id=str(saved_nodes[0].id),
+                    target_user_id=self.user2.id,
+                )
+                self.assertEqual(reassigned["new_owner_id"], self.user2.id)
+                self.assertEqual(saved_nodes[0].owner_id, self.user2.id)
+
+                # Deleting root mount path must be blocked
+                with self.assertRaises(ValueError):
+                    manipulate_mapping_data("delete_untracked_path", path=tmp_dir)
+
+
+def _mock_save_node(store_list, obj):
+    if not getattr(obj, "id", None):
+        obj.id = ObjectId()
+    if obj not in store_list:
+        store_list.append(obj)
+    return obj
+
+
+class _MockQuerySet(list):
+    def __init__(self, items, filters):
+        matched = []
+        for item in items:
+            ok = True
+            for k, v in filters.items():
+                if k == "name__iexact":
+                    if (getattr(item, "name", "") or "").lower() != str(v or "").lower():
+                        ok = False
+                        break
+                elif k == "id":
+                    if str(getattr(item, "id", "")) != str(v):
+                        ok = False
+                        break
+                elif k == "disk":
+                    d = getattr(item, "disk", None)
+                    if (str(getattr(d, "id", "")) if d else None) != (str(getattr(v, "id", "")) if v else None):
+                        ok = False
+                        break
+                elif k == "parent":
+                    p = getattr(item, "parent", None)
+                    if (str(getattr(p, "id", "")) if p else None) != (str(getattr(v, "id", "")) if v else None):
+                        ok = False
+                        break
+                elif getattr(item, k, None) != v:
+                    ok = False
+                    break
+            if ok:
+                matched.append(item)
+        super().__init__(matched)
+
+    def first(self):
+        return self[0] if self else None
+
+    def count(self):
+        return len(self)
+
+    def update(self, **kwargs):
+        return len(self)

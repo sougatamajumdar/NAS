@@ -15,6 +15,7 @@ import {
   CheckCircle2,
   AlertTriangle,
   Trash2,
+  FolderSync,
 } from "lucide-react"
 import { Card } from "@/components/ui/card"
 import { useAdminStore } from "@/store/adminStore"
@@ -25,12 +26,14 @@ import DiskTable from "@/components/admin/DiskTable"
 import BackupTable from "@/components/admin/BackupTable"
 import StorageBar from "@/components/admin/StorageBar"
 import AdminSettingsPanel from "@/components/admin/AdminSettingsPanel"
+import AdminUserMappingsPanel from "@/components/admin/AdminUserMappingsPanel"
 import { formatBytes } from "@/utils/formatters"
 import { toast } from "sonner"
 
 const TABS = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
   { id: "storage", label: "Storage & Disks", icon: HardDrive },
+  { id: "mappings", label: "User Maps & Sync", icon: FolderSync },
   { id: "users", label: "Users & Quotas", icon: Users },
   { id: "backups", label: "Backups", icon: Archive },
   { id: "settings", label: "Settings & AI Engine", icon: Settings2 },
@@ -755,6 +758,9 @@ export default function AdminDashboard() {
           </div>
         </div>
       )}
+
+      {/* TAB 6: USER STORAGE MAPPINGS & DIRECT HDD SYNC */}
+      {activeTab === "mappings" && <AdminUserMappingsPanel />}
 
       {/* TAB 5: SETTINGS & AI ENGINE SETUP */}
       {activeTab === "settings" && (

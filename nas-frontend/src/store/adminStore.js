@@ -57,6 +57,19 @@ export const useAdminStore = create((set, get) => ({
   processingDiskId: null,
   maintenanceLoading: false,
 
+  userMappings: [],
+  mappingDisks: [],
+  mappingsLoading: false,
+  browseData: null,
+  browseLoading: false,
+  diskBrowseData: null,
+  diskBrowseLoading: false,
+  syncingMappingId: null,
+  assigningPathLoading: false,
+  manipulatingLoading: false,
+  userDbNodes: [],
+  userDbNodesLoading: false,
+
   fetchAdminData: async () => {
     set({ loading: true })
     try {
@@ -477,5 +490,167 @@ export const useAdminStore = create((set, get) => ({
       backupsNext: response.data.next,
       backupsPrevious: response.data.previous,
     })
+  },
+
+  // ======================
+  // USER <-> HDD MAPPINGS, BROWSE & DB SYNC
+  // ======================
+  fetchUserMappings: async (userId = null) => {
+    set({ mappingsLoading: true })
+    try {
+      const q = userId ? `?user_id=${userId}` : ""
+      const res = await api.get(`/admin/storage-mappings/${q}`)
+      const payload = res.data?.data || res.data || {}
+      set({
+        userMappings: payload.user_mappings || [],
+        mappingDisks: payload.disks || [],
+        mappingsLoading: false,
+      })
+      return payload
+    } catch (error) {
+      set({ mappingsLoading: false })
+      toast.error(error?.response?.data?.error || "Failed to load user storage mappings")
+      return null
+    }
+  },
+
+  createUserMapping: async (data) => {
+    try {
+      const res = await api.post("/admin/storage-mappings/", data)
+      const payload = res.data?.data || res.data || {}
+      toast.success(
+        payload.sync
+          ? `Mapped storage & synced ${payload.sync.files_indexed || 0} files`
+          : payload.created
+          ? "HDD folder mapped to user"
+          : "Storage mapping updated"
+      )
+      await Promise.all([get().fetchUserMappings(), get().fetchAdminData()])
+      return { success: true, data: payload }
+    } catch (error) {
+      toast.error(error?.response?.data?.error || "Failed to map HDD folder to user")
+      return { success: false }
+    }
+  },
+
+  setPrimaryUserMapping: async (mappingId) => {
+    try {
+      await api.patch(`/admin/storage-mappings/${mappingId}/`, { is_primary: true })
+      toast.success("Primary HDD upload folder updated")
+      await get().fetchUserMappings()
+      return { success: true }
+    } catch (error) {
+      toast.error(error?.response?.data?.error || "Failed to update primary mapping")
+      return { success: false }
+    }
+  },
+
+  deleteUserMapping: async (mappingId, deleteNodes = false) => {
+    try {
+      await api.delete(`/admin/storage-mappings/${mappingId}/?delete_nodes=${deleteNodes ? "true" : "false"}`)
+      toast.success("Storage mapping removed")
+      await Promise.all([get().fetchUserMappings(), get().fetchAdminData()])
+      return { success: true }
+    } catch (error) {
+      toast.error(error?.response?.data?.error || "Failed to remove storage mapping")
+      return { success: false }
+    }
+  },
+
+  browseMappingDirectory: async (mappingId, subpath = "") => {
+    set({ browseLoading: true })
+    try {
+      const q = subpath ? `?subpath=${encodeURIComponent(subpath)}` : ""
+      const res = await api.get(`/admin/storage-mappings/${mappingId}/browse/${q}`)
+      const payload = res.data?.data || res.data
+      set({ browseData: payload, browseLoading: false })
+      return payload
+    } catch (error) {
+      set({ browseLoading: false })
+      toast.error(error?.response?.data?.error || "Failed to inspect HDD directory")
+      return null
+    }
+  },
+
+  browsePhysicalDisk: async (diskId, subpath = "") => {
+    set({ diskBrowseLoading: true })
+    try {
+      const q = `?disk_id=${encodeURIComponent(diskId)}${subpath ? `&subpath=${encodeURIComponent(subpath)}` : ""}`
+      const res = await api.get(`/admin/disks/browse/${q}`)
+      const payload = res.data?.data || res.data
+      set({ diskBrowseData: payload, diskBrowseLoading: false })
+      return payload
+    } catch (error) {
+      set({ diskBrowseLoading: false })
+      toast.error(error?.response?.data?.error || "Failed to browse disk folder")
+      return null
+    }
+  },
+
+  syncMappingToDb: async (mappingId, options = {}) => {
+    set({ syncingMappingId: mappingId })
+    try {
+      const res = await api.post(`/admin/storage-mappings/${mappingId}/sync/`, options)
+      const payload = res.data?.data || res.data || {}
+      const sync = payload.sync || {}
+      toast.success(
+        `Synced: ${sync.files_indexed ?? 0} files added, ${sync.folders_created ?? 0} folders created` +
+          (sync.orphans_removed ? `, ${sync.orphans_removed} orphans cleaned` : "")
+      )
+      await Promise.all([get().fetchUserMappings(), get().fetchAdminData(), get().fetchQuotas()])
+      return { success: true, data: payload }
+    } catch (error) {
+      toast.error(error?.response?.data?.error || "Disk sync failed")
+      return { success: false }
+    } finally {
+      set({ syncingMappingId: null })
+    }
+  },
+
+  assignHddPathToUser: async (payload) => {
+    set({ assigningPathLoading: true })
+    try {
+      const res = await api.post("/admin/storage-mappings/assign-path/", payload)
+      const data = res.data?.data || res.data || {}
+      const r = data.result || {}
+      toast.success(`Mapped & indexed ${r.files_indexed ?? 0} files to user database`)
+      await Promise.all([get().fetchUserMappings(), get().fetchAdminData(), get().fetchQuotas()])
+      return { success: true, data }
+    } catch (error) {
+      toast.error(error?.response?.data?.error || "Failed to assign HDD path to user")
+      return { success: false }
+    } finally {
+      set({ assigningPathLoading: false })
+    }
+  },
+
+  fetchUserDbNodes: async (userId, search = "") => {
+    if (!userId) return
+    set({ userDbNodesLoading: true })
+    try {
+      const q = search ? `&q=${encodeURIComponent(search)}` : ""
+      const res = await api.get(`/admin/storage-mappings/manipulate/?user_id=${userId}${q}`)
+      const payload = res.data?.data || res.data || {}
+      set({ userDbNodes: payload.nodes || [], userDbNodesLoading: false })
+    } catch (error) {
+      set({ userDbNodesLoading: false })
+      toast.error(error?.response?.data?.error || "Failed to load user database map")
+    }
+  },
+
+  manipulateMapping: async (payload) => {
+    set({ manipulatingLoading: true })
+    try {
+      const res = await api.post("/admin/storage-mappings/manipulate/", payload)
+      const data = res.data?.data || res.data || {}
+      toast.success("Database & storage updated cleanly")
+      await Promise.all([get().fetchUserMappings(), get().fetchAdminData(), get().fetchQuotas()])
+      return { success: true, data }
+    } catch (error) {
+      toast.error(error?.response?.data?.error || "Operation failed")
+      return { success: false }
+    } finally {
+      set({ manipulatingLoading: false })
+    }
   },
 }))
