@@ -1162,7 +1162,7 @@ class AdminUserStorageMappingTests(TestCase):
                 self.assertIsNone(stranded.parent)
 
     def test_assign_path_and_manipulate_safety_guards(self):
-        from storage.services import assign_hdd_path_to_user, manipulate_mapping_data
+        from storage.services import assign_hdd_path_to_user, manipulate_mapping_data, sync_mapping_to_user_db
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             ext_folder = os.path.join(tmp_dir, "CameraRoll")
@@ -1241,54 +1241,44 @@ class AdminUserStorageMappingTests(TestCase):
                 with self.assertRaises(ValueError):
                     manipulate_mapping_data("delete_untracked_path", path=tmp_dir)
 
-                # Moving a web-uploaded UUID file from User2's vault to User2's SAME vault must NOT rename to '(1)' or create duplicate
-                uuid_phys_path = os.path.join(user2_vault, "99aa11bb-uuid.pdf")
-                with open(uuid_phys_path, "wb") as uf:
-                    uf.write(b"%PDF-1.4\n%test")
-                u2_mapping = UserStorageMapping(
-                    id=ObjectId(),
-                    user_id=self.user2.id,
-                    disk=disk,
-                    storage_path=user2_vault,
-                    is_primary=True,
+                # Assigning a file via copy_to_user_vault & move_to_user_vault indexes cleanly to Root Drive
+                src_copy = os.path.join(tmp_dir, "incoming_doc.txt")
+                with open(src_copy, "w", encoding="utf-8") as sf:
+                    sf.write("copy and move test content")
+                copy_res = assign_hdd_path_to_user(
+                    source_path=src_copy,
+                    target_user_id=self.user2.id,
+                    mode="copy_to_user_vault",
+                    disk_id=str(disk.id),
                 )
-                saved_mappings.append(u2_mapping)
-                uuid_node = Node(
+                self.assertEqual(copy_res["files_indexed"], 1)
+                self.assertTrue(os.path.exists(src_copy))
+                copied_nodes = [n for n in saved_nodes if n.name == "incoming_doc.txt" and n.owner_id == self.user2.id]
+                self.assertEqual(len(copied_nodes), 1)
+                self.assertIsNone(copied_nodes[0].parent)
+                self.assertFalse(copied_nodes[0].is_trashed)
+
+                # Syncing into a folder whose earlier DB folder was trashed creates an active folder (never traps new files in Trash)
+                old_trashed_dir = os.path.join(user2_vault, "TrashedSub")
+                os.makedirs(old_trashed_dir, exist_ok=True)
+                with open(os.path.join(old_trashed_dir, "fresh.txt"), "w", encoding="utf-8") as ff:
+                    ff.write("fresh file")
+                trashed_folder_node = Node(
                     id=ObjectId(),
-                    name="TaxReturn2026.pdf",
-                    type="FILE",
+                    name="TrashedSub",
+                    type="FOLDER",
                     owner_id=self.user2.id,
                     parent=None,
                     disk=disk,
-                    file_path=uuid_phys_path,
-                    size=14,
+                    file_path=old_trashed_dir,
+                    is_trashed=True,
                 )
-                saved_nodes.append(uuid_node)
-
-                same_move = assign_hdd_path_to_user(
-                    source_path=uuid_phys_path,
-                    target_user_id=self.user2.id,
-                    mode="move_to_user_vault",
-                    disk_id=str(disk.id),
-                )
-                self.assertTrue(same_move.get("in_place_updated"))
-                self.assertEqual(uuid_node.name, "TaxReturn2026.pdf")
-                self.assertTrue(os.path.exists(uuid_phys_path))
-                self.assertFalse(os.path.exists(os.path.join(user2_vault, "99aa11bb-uuid (1).pdf")))
-
-                # Moving that UUID file from User2's vault to User1's vault preserves DB name 'TaxReturn2026.pdf' with ZERO orphans!
-                cross_move = assign_hdd_path_to_user(
-                    source_path=uuid_phys_path,
-                    target_user_id=self.user.id,
-                    mode="move_to_user_vault",
-                    disk_id=str(disk.id),
-                )
-                self.assertEqual(uuid_node.owner_id, self.user.id)
-                self.assertEqual(uuid_node.name, "TaxReturn2026.pdf")
-                self.assertIsNone(uuid_node.parent)
-                self.assertFalse(os.path.exists(uuid_phys_path))
-                self.assertTrue(os.path.exists(cross_move["moved_physical_path"]))
-                self.assertEqual(uuid_node.file_path, cross_move["moved_physical_path"])
+                saved_nodes.append(trashed_folder_node)
+                sync_trashed_res = sync_mapping_to_user_db(saved_mappings[-1], auto_tag=False)
+                self.assertEqual(sync_trashed_res["files_indexed"], 1)
+                fresh_node = [n for n in saved_nodes if n.name == "fresh.txt"][0]
+                self.assertIsNotNone(fresh_node.parent)
+                self.assertFalse(fresh_node.parent.is_trashed)
 
 
 def _mock_save_node(store_list, obj):

@@ -2657,10 +2657,14 @@ class AdminMappingBrowseView(BaseAPIView):
         target_folders = []
         try:
             for f in Node.objects.filter(owner_id=mapping.user_id, type="FOLDER", is_trashed=False).order_by("name"):
+                try:
+                    p_id = str(f.parent.id) if f.parent else None
+                except Exception:
+                    p_id = None
                 target_folders.append({
                     "id": str(f.id),
                     "name": f.name,
-                    "parent_id": str(f.parent.id) if f.parent else None,
+                    "parent_id": p_id,
                 })
         except Exception:
             pass

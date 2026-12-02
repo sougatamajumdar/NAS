@@ -1383,19 +1383,10 @@ export default function AdminUserMappingsPanel({ initialUserId = null, onOpenDat
                                   {entry.name}
                                 </button>
                               ) : (
-                                <span className="truncate">
-                                  {entry.name}
-                                  {entry.db_name && entry.db_name !== entry.name && (
-                                    <span className="ml-1.5 text-[10px] text-primary">
-                                      (DB: {entry.db_name})
-                                    </span>
-                                  )}
-                                </span>
+                                <span className="truncate">{entry.name}</span>
                               )}
                               <span className="text-[10px] text-muted-foreground shrink-0">
-                                {entry.is_dir
-                                  ? `${entry.child_file_count ?? 0} files`
-                                  : formatBytes(entry.size)}
+                                {entry.is_dir ? "" : formatBytes(entry.size)}
                               </span>
                             </div>
 
@@ -1404,15 +1395,11 @@ export default function AdminUserMappingsPanel({ initialUserId = null, onOpenDat
                                 className={`px-2 py-0.5 rounded-full text-[10px] ${
                                   entry.status === "synced"
                                     ? "bg-emerald-500/15 text-emerald-400"
-                                    : entry.status === "trashed"
-                                    ? "bg-amber-500/15 text-amber-300"
                                     : "bg-white/10 text-muted-foreground"
                                 }`}
                               >
                                 {entry.status === "synced"
                                   ? `Owned by ${entry.owner_username}`
-                                  : entry.status === "trashed"
-                                  ? `In Trash (${entry.owner_username})`
                                   : "Unmapped"}
                               </span>
                               <Button
