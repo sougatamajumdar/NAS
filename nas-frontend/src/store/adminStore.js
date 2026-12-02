@@ -611,6 +611,9 @@ export const useAdminStore = create((set, get) => ({
           `Scanned ${sync.total_scanned_files ?? 0} files: ${parts.join(", ") || "up to date"}`
         )
       }
+      if ((sync.trashed_skipped ?? 0) > 0) {
+        toast.info(`${sync.trashed_skipped} file(s) are in the user's Recycle Bin — check 'Restore trashed' to restore to Drive.`)
+      }
       await Promise.all([get().fetchUserMappings(), get().fetchAdminData(), get().fetchQuotas()])
       return { success: true, data: payload }
     } catch (error) {
@@ -627,7 +630,13 @@ export const useAdminStore = create((set, get) => ({
       const res = await api.post("/admin/storage-mappings/assign-path/", payload)
       const data = res.data?.data || res.data || {}
       const r = data.result || {}
-      toast.success(`Mapped & indexed ${r.files_indexed ?? 0} files to user database`)
+      if (r.in_place_updated) {
+        toast.success(`Updated '${r.node_name || "item"}' cleanly in user's HDD vault (no duplicate created)`)
+      } else if (r.moved_physical_path) {
+        toast.success(`Moved '${r.node_name || "item"}' cleanly to user's Drive & HDD vault`)
+      } else {
+        toast.success(`Mapped & indexed ${(r.files_indexed ?? 0) + (r.files_updated ?? 0)} item(s) to user database`)
+      }
       await Promise.all([get().fetchUserMappings(), get().fetchAdminData(), get().fetchQuotas()])
       return { success: true, data }
     } catch (error) {

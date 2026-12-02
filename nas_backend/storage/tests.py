@@ -1241,6 +1241,55 @@ class AdminUserStorageMappingTests(TestCase):
                 with self.assertRaises(ValueError):
                     manipulate_mapping_data("delete_untracked_path", path=tmp_dir)
 
+                # Moving a web-uploaded UUID file from User2's vault to User2's SAME vault must NOT rename to '(1)' or create duplicate
+                uuid_phys_path = os.path.join(user2_vault, "99aa11bb-uuid.pdf")
+                with open(uuid_phys_path, "wb") as uf:
+                    uf.write(b"%PDF-1.4\n%test")
+                u2_mapping = UserStorageMapping(
+                    id=ObjectId(),
+                    user_id=self.user2.id,
+                    disk=disk,
+                    storage_path=user2_vault,
+                    is_primary=True,
+                )
+                saved_mappings.append(u2_mapping)
+                uuid_node = Node(
+                    id=ObjectId(),
+                    name="TaxReturn2026.pdf",
+                    type="FILE",
+                    owner_id=self.user2.id,
+                    parent=None,
+                    disk=disk,
+                    file_path=uuid_phys_path,
+                    size=14,
+                )
+                saved_nodes.append(uuid_node)
+
+                same_move = assign_hdd_path_to_user(
+                    source_path=uuid_phys_path,
+                    target_user_id=self.user2.id,
+                    mode="move_to_user_vault",
+                    disk_id=str(disk.id),
+                )
+                self.assertTrue(same_move.get("in_place_updated"))
+                self.assertEqual(uuid_node.name, "TaxReturn2026.pdf")
+                self.assertTrue(os.path.exists(uuid_phys_path))
+                self.assertFalse(os.path.exists(os.path.join(user2_vault, "99aa11bb-uuid (1).pdf")))
+
+                # Moving that UUID file from User2's vault to User1's vault preserves DB name 'TaxReturn2026.pdf' with ZERO orphans!
+                cross_move = assign_hdd_path_to_user(
+                    source_path=uuid_phys_path,
+                    target_user_id=self.user.id,
+                    mode="move_to_user_vault",
+                    disk_id=str(disk.id),
+                )
+                self.assertEqual(uuid_node.owner_id, self.user.id)
+                self.assertEqual(uuid_node.name, "TaxReturn2026.pdf")
+                self.assertIsNone(uuid_node.parent)
+                self.assertFalse(os.path.exists(uuid_phys_path))
+                self.assertTrue(os.path.exists(cross_move["moved_physical_path"]))
+                self.assertEqual(uuid_node.file_path, cross_move["moved_physical_path"])
+
 
 def _mock_save_node(store_list, obj):
     if not getattr(obj, "id", None):

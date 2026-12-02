@@ -51,6 +51,9 @@ export const useAuthStore = create( persist ((set) => ({
         data
       )
 
+      useFileStore.getState().resetStore()
+      useFileStore.persist.clearStorage()
+
       set({
         user: response.data.user,
         loading: false,

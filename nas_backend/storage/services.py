@@ -1256,6 +1256,26 @@ def _ensure_folder_hierarchy(
     return current_parent, folders_created, folders_linked
 
 
+def _find_any_node_by_path(abs_path, preferred_owner_id=None):
+    """Find any existing Node pointing to abs_path (normalized), preferring preferred_owner_id."""
+    norm_target = _norm_path(abs_path)
+    if not norm_target:
+        return None
+    fallback = None
+    try:
+        for n in Node.objects.all():
+            if not n.file_path:
+                continue
+            if _norm_path(n.file_path) == norm_target:
+                if preferred_owner_id is not None and n.owner_id == int(preferred_owner_id) and not n.is_trashed:
+                    return n
+                if fallback is None or (not n.is_trashed and fallback.is_trashed):
+                    fallback = n
+    except Exception:
+        pass
+    return fallback
+
+
 def _index_single_file_to_db(
     abs_file_path,
     owner_id,
@@ -1266,6 +1286,7 @@ def _index_single_file_to_db(
     restore_trashed=False,
     assign_parent_on_existing=False,
     existing_files_cache=None,
+    preferred_name=None,
 ):
     """Create or refresh a MongoDB Node pointing in-place to an existing file on disk."""
     norm_target = _norm_path(abs_file_path)
@@ -1293,6 +1314,11 @@ def _index_single_file_to_db(
             existing.file_hash = _compute_sha256(abs_file_path)
             existing.updated_at = datetime.utcnow()
             existing.save()
+            if parent_node is None:
+                try:
+                    Node.objects.filter(id=existing.id).update(set__parent=None, set__is_trashed=False, set__trashed_at=None)
+                except Exception:
+                    pass
             if auto_tag:
                 try:
                     from .ai_services import auto_generate_tags_and_categorize
@@ -1302,9 +1328,15 @@ def _index_single_file_to_db(
             return existing, "restored"
 
         needs_update = force_resync or (existing.size != file_size) or (not existing.file_hash)
-        if assign_parent_on_existing and parent_node is not None and (
-            not existing.parent or str(existing.parent.id) != str(parent_node.id)
-        ):
+        existing_pid = None
+        parent_broken = False
+        try:
+            existing_pid = str(existing.parent.id) if existing.parent else None
+        except Exception:
+            parent_broken = True
+
+        target_pid = str(parent_node.id) if parent_node else None
+        if parent_broken or (assign_parent_on_existing and existing_pid != target_pid):
             existing.parent = parent_node
             needs_update = True
 
@@ -1317,6 +1349,11 @@ def _index_single_file_to_db(
             existing.file_path = abs_file_path
             existing.updated_at = datetime.utcnow()
             existing.save()
+            if existing.parent is None:
+                try:
+                    Node.objects.filter(id=existing.id).update(set__parent=None)
+                except Exception:
+                    pass
             if auto_tag and (force_resync or not existing.ai_tags):
                 try:
                     from .ai_services import auto_generate_tags_and_categorize
@@ -1327,7 +1364,7 @@ def _index_single_file_to_db(
 
         return existing, "skipped"
 
-    raw_name = os.path.basename(abs_file_path)
+    raw_name = (preferred_name or "").strip() or os.path.basename(abs_file_path)
     safe_name = resolve_unique_filename(owner_id, parent_node, raw_name)
     file_hash = _compute_sha256(abs_file_path)
 
@@ -1342,6 +1379,11 @@ def _index_single_file_to_db(
         file_hash=file_hash,
     )
     node.save()
+    if parent_node is None:
+        try:
+            Node.objects.filter(id=node.id).update(set__parent=None)
+        except Exception:
+            pass
     if existing_files_cache is not None:
         existing_files_cache[norm_target] = node
 
@@ -1531,6 +1573,7 @@ def sync_mapping_to_user_db(
         except Exception as e:
             logger.warning(f"Orphan cleanup warning: {e}")
 
+    repair_user_broken_parents(owner_id)
     get_user_quota_info(owner_id)
     if mapping.disk:
         refresh_disk_usage(mapping.disk)
@@ -1566,8 +1609,8 @@ def assign_hdd_path_to_user(
     Connect an existing physical HDD file or folder to a target user's NAS database.
     Modes:
       - 'link_in_place': register files directly where they sit on disk (optionally creating UserStorageMapping).
-      - 'copy_to_user_vault': copy into user's mapped disk folder and index in DB.
-      - 'move_to_user_vault': move into user's mapped disk folder and index in DB.
+      - 'copy_to_user_vault': copy into user's mapped disk folder and index in DB (preserving original DB filename).
+      - 'move_to_user_vault': move cleanly into user's primary HDD folder WITHOUT leaving orphans or UUID/counter renames.
     """
     owner_id = int(target_user_id)
     abs_src = os.path.abspath(source_path or "")
@@ -1595,6 +1638,9 @@ def assign_hdd_path_to_user(
     if target_parent_id:
         base_parent = Node.objects.filter(id=target_parent_id, owner_id=owner_id, type="FOLDER", is_trashed=False).first()
 
+    source_node = _find_any_node_by_path(abs_src, preferred_owner_id=owner_id)
+    preferred_name = source_node.name if (source_node and os.path.isfile(abs_src)) else None
+
     if mode == "link_in_place":
         if os.path.isdir(abs_src):
             mapping, _ = ensure_user_mapping_for_disk(
@@ -1608,8 +1654,15 @@ def assign_hdd_path_to_user(
             )
             return sync_mapping_to_user_db(mapping, target_user_id=owner_id, target_parent_id=target_parent_id)
         else:
-            node, outcome = _index_single_file_to_db(abs_src, owner_id=owner_id, parent_node=base_parent, disk=target_disk)
+            node, outcome = _index_single_file_to_db(
+                abs_src,
+                owner_id=owner_id,
+                parent_node=base_parent,
+                disk=target_disk,
+                preferred_name=preferred_name,
+            )
             created = outcome in ("created", "restored")
+            repair_user_broken_parents(owner_id)
             get_user_quota_info(owner_id)
             refresh_disk_usage(target_disk)
             return {
@@ -1619,14 +1672,51 @@ def assign_hdd_path_to_user(
                 "folders_created": 0,
                 "indexed_bytes": node.size if created else 0,
                 "node_id": str(node.id),
+                "node_name": node.name,
             }
 
     elif mode in ("copy_to_user_vault", "move_to_user_vault"):
-        mapping = UserStorageMapping.objects.filter(user_id=owner_id, disk=target_disk).first()
+        mapping = (
+            UserStorageMapping.objects.filter(user_id=owner_id, disk=target_disk, is_primary=True).first()
+            or UserStorageMapping.objects.filter(user_id=owner_id, disk=target_disk).first()
+            or UserStorageMapping.objects.filter(user_id=owner_id, is_primary=True).first()
+            or UserStorageMapping.objects.filter(user_id=owner_id).first()
+        )
         if not mapping:
-            mapping, _ = ensure_user_mapping_for_disk(owner_id, target_disk, is_primary=False)
+            mapping, _ = ensure_user_mapping_for_disk(owner_id, target_disk, is_primary=True)
+
+        dest_disk = mapping.disk or target_disk
         dest_root = os.path.abspath(mapping.storage_path)
         os.makedirs(dest_root, exist_ok=True)
+
+        # If move_to_user_vault is selected when file/folder is ALREADY directly in dest_root,
+        # do NOT rename it to '(1)' or duplicate/orphan it — just ensure/update its DB link in-place!
+        if mode == "move_to_user_vault" and _norm_path(os.path.dirname(abs_src)) == _norm_path(dest_root):
+            if source_node:
+                old_uid = source_node.owner_id
+                _reassign_node_recursive(source_node, owner_id, base_parent, is_root=(base_parent is None))
+                repair_user_broken_parents(owner_id)
+                get_user_quota_info(old_uid)
+                get_user_quota_info(owner_id)
+                refresh_disk_usage(dest_disk)
+                return {
+                    "files_indexed": 0,
+                    "files_updated": 1,
+                    "skipped_existing": 0,
+                    "folders_created": 0,
+                    "indexed_bytes": source_node.size or 0,
+                    "node_id": str(source_node.id),
+                    "node_name": source_node.name,
+                    "in_place_updated": True,
+                }
+            rel_same = os.path.relpath(abs_src, dest_root).replace("\\", "/")
+            return sync_mapping_to_user_db(
+                mapping,
+                target_user_id=owner_id,
+                relative_paths=[rel_same],
+                target_parent_id=target_parent_id,
+                force_resync=True,
+            )
 
         base_name = os.path.basename(abs_src)
         dest_path = os.path.join(dest_root, base_name)
@@ -1641,16 +1731,92 @@ def assign_hdd_path_to_user(
                 shutil.copytree(abs_src, dest_path)
             else:
                 shutil.copy2(abs_src, dest_path)
-        else:
-            shutil.move(abs_src, dest_path)
+                if preferred_name:
+                    node, outcome = _index_single_file_to_db(
+                        dest_path,
+                        owner_id=owner_id,
+                        parent_node=base_parent,
+                        disk=dest_disk,
+                        preferred_name=preferred_name,
+                    )
+                    repair_user_broken_parents(owner_id)
+                    get_user_quota_info(owner_id)
+                    refresh_disk_usage(dest_disk)
+                    return {
+                        "files_indexed": 1 if outcome == "created" else 0,
+                        "files_updated": 1 if outcome == "updated" else 0,
+                        "skipped_existing": 0 if outcome in ("created", "updated", "restored") else 1,
+                        "folders_created": 0,
+                        "indexed_bytes": node.size if outcome in ("created", "restored") else 0,
+                        "node_id": str(node.id),
+                        "node_name": node.name,
+                    }
 
-        rel_target = os.path.relpath(dest_path, dest_root).replace("\\", "/")
-        return sync_mapping_to_user_db(
-            mapping,
-            target_user_id=owner_id,
-            relative_paths=[rel_target],
-            target_parent_id=target_parent_id,
-        )
+            rel_target = os.path.relpath(dest_path, dest_root).replace("\\", "/")
+            return sync_mapping_to_user_db(
+                mapping,
+                target_user_id=owner_id,
+                relative_paths=[rel_target],
+                target_parent_id=target_parent_id,
+            )
+
+        else:
+            # move_to_user_vault: migrate existing DB record(s) if tracked so zero orphans or UUID renames happen!
+            was_dir = os.path.isdir(abs_src)
+            shutil.move(abs_src, dest_path)
+            if source_node:
+                old_uid = source_node.owner_id
+                count = _reassign_node_recursive(
+                    source_node,
+                    owner_id,
+                    base_parent,
+                    is_root=(base_parent is None),
+                )
+                _rewrite_moved_paths_recursive(source_node, abs_src, dest_path, dest_disk)
+                repair_user_broken_parents(owner_id)
+                get_user_quota_info(old_uid)
+                get_user_quota_info(owner_id)
+                refresh_disk_usage(dest_disk)
+                return {
+                    "files_indexed": 0,
+                    "files_updated": count,
+                    "reassigned_count": count,
+                    "skipped_existing": 0,
+                    "folders_created": 0,
+                    "indexed_bytes": source_node.size or 0,
+                    "node_id": str(source_node.id),
+                    "node_name": source_node.name,
+                    "moved_physical_path": dest_path,
+                }
+
+            if was_dir:
+                affected_owners = set()
+                try:
+                    for tracked_child in list(Node.objects.all()):
+                        if tracked_child.file_path and _is_path_within(tracked_child.file_path, abs_src):
+                            affected_owners.add(tracked_child.owner_id)
+                            rel_c = os.path.relpath(os.path.abspath(tracked_child.file_path), abs_src)
+                            new_c_path = os.path.abspath(dest_path) if rel_c in (".", "") else os.path.abspath(os.path.join(dest_path, rel_c))
+                            tracked_child.file_path = new_c_path
+                            tracked_child.disk = dest_disk
+                            tracked_child.owner_id = owner_id
+                            tracked_child.is_trashed = False
+                            tracked_child.trashed_at = None
+                            tracked_child.save()
+                except Exception:
+                    pass
+                for old_o in affected_owners:
+                    repair_user_broken_parents(old_o)
+                    get_user_quota_info(old_o)
+
+            rel_target = os.path.relpath(dest_path, dest_root).replace("\\", "/")
+            return sync_mapping_to_user_db(
+                mapping,
+                target_user_id=owner_id,
+                relative_paths=[rel_target],
+                target_parent_id=target_parent_id,
+                force_resync=True,
+            )
 
     raise ValueError(f"Unsupported mode: {mode}")
 
